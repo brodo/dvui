@@ -75,6 +75,10 @@ pub const AppConfig = union(enum) {
 pub const StartOptions = struct {
     /// The initial size of the application window
     size: dvui.Size,
+    /// Where the application window opens: its top left corner in the system's screen
+    /// coordinates. Null lets the system place it. A geometry restored by
+    /// `persist_window_geometry` takes precedence over both this and `size`.
+    position: ?dvui.Point = null,
     /// Set the minimum size of the window
     min_size: ?dvui.Size = null,
     /// Set the maximum size of the window
@@ -88,6 +92,11 @@ pub const StartOptions = struct {
     /// Used for things like SDL preference path. (when `pref_path` is null)
     /// Must be static for the application lifetime.
     app: [:0]const u8,
+    /// The program's id, in reverse domain notation as "org.example.App": under Wayland the
+    /// app id of its windows, under X11 the class of their WM_CLASS, by which the desktop
+    /// finds its .desktop file (currently SDL only). Where it is given, `app` is the name the
+    /// backend gives the program. Null leaves both to the backend.
+    app_id: ?[:0]const u8 = null,
     /// Title that identify the OS window (typically displayed on window bar)
     title: [:0]const u8,
     /// content of a PNG image (or any other format stb_image can load)

@@ -445,6 +445,13 @@ pub fn stateSet(self: *Self, state: dvui.enums.WindowState) void {
     self.backend.windowStateSet(self, state);
 }
 
+/// Bring the OS window to the front and give it the keyboard focus, if supported by the
+/// backend. The system may refuse to, as Wayland compositors do while no window of the
+/// program is in front.
+pub fn raise(self: *Self) void {
+    self.backend.raise(self);
+}
+
 pub fn addFont(self: *Self, name: []const u8, ttf_bytes: []const u8, ttf_bytes_allocator: ?std.mem.Allocator) (std.mem.Allocator.Error || dvui.Font.Error)!void {
     try self.fonts.database.ensureUnusedCapacity(self.gpa, 1);
     // TODO: try to get this info from the ttf file, and also add override options

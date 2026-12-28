@@ -84,11 +84,21 @@ pub const InitOptions = struct {
     environ_map: ?*std.process.Environ.Map = null,
     /// The initial size of the application window
     size: dvui.Size,
+    /// Where the window opens: its top left corner in the system's screen coordinates, as SDL
+    /// gives them (points on macOS, pixels on X11 and Windows). Wayland places windows itself.
+    /// Null lets the system place it. A geometry restored by `persist_window_geometry`
+    /// takes precedence over both this and `size`.
+    position: ?dvui.Point = null,
     /// Set the minimum size of the window
     min_size: ?dvui.Size = null,
     /// Set the maximum size of the window
     max_size: ?dvui.Size = null,
     vsync: bool,
+    /// The program's id, in reverse domain notation as "org.example.App": the app id of its
+    /// windows under Wayland and the class of their WM_CLASS under X11, by which the desktop
+    /// finds the program's .desktop file. Where it is given, `app` is the name SDL gives the
+    /// program. Null leaves both to SDL. Read by `initWindow`, before SDL starts.
+    app_id: ?[:0]const u8 = null,
     /// Organization name for the app.
     /// Used for things like SDL preference path. (when `pref_path` is null)
     /// Must be static for the application lifetime.
@@ -151,9 +161,24 @@ pub fn initSDL() !void {
     }
 }
 
+/// Names the program to SDL by `id` and `name`, as `InitOptions.app_id` says. SDL2 reads the
+/// id from the environment, where a variable already set wins, and takes no name.
+fn appIdSet(id: [:0]const u8, name: [:0]const u8) void {
+    if (sdl3) {
+        const what = "SDL_SetAppMetadataProperty in initWindow";
+        toErr(c.SDL_SetAppMetadataProperty(c.SDL_PROP_APP_METADATA_IDENTIFIER_STRING, id.ptr), what) catch {};
+        if (name.len > 0)
+            toErr(c.SDL_SetAppMetadataProperty(c.SDL_PROP_APP_METADATA_NAME_STRING, name.ptr), what) catch {};
+    } else {
+        _ = c.SDL_setenv("SDL_VIDEO_X11_WMCLASS", id.ptr, 0);
+        _ = c.SDL_setenv("SDL_VIDEO_WAYLAND_WMCLASS", id.ptr, 0);
+    }
+}
+
 /// SDL backend initialsation of "primary" window.
 /// OS window is owned by dvui
 pub fn initWindow(init_options: InitOptions) !SDLBackend {
+    if (init_options.app_id) |id| appIdSet(id, init_options.app);
     try initSDL();
     const new = try createWindowRenderer(init_options);
 
@@ -178,6 +203,7 @@ pub fn initWindowSecondary(parent: *SDLBackend, dvui_winid: dvui.Id, child_win_o
         .environ_map = parent_opts.environ_map,
 
         .size = child_win_opts.size orelse parent_opts.size,
+        .position = child_win_opts.position,
         .min_size = child_win_opts.min_size orelse parent_opts.min_size,
         .max_size = child_win_opts.max_size orelse parent_opts.max_size,
         .vsync = parent_opts.vsync,
@@ -189,7 +215,8 @@ pub fn initWindowSecondary(parent: *SDLBackend, dvui_winid: dvui.Id, child_win_o
         .fullscreen = child_win_opts.fullscreen,
         .transparent = parent_opts.transparent,
         .sdl_init = false,
-        .persist_window_geometry = parent_opts.persist_window_geometry,
+        .persist_window_geometry = child_win_opts.persist_geometry orelse parent_opts.persist_window_geometry,
+        .pref_path = parent_opts.pref_path,
         .dvui_winid = dvui_winid,
     };
     const new = try createWindowRenderer(new_init_opts);
@@ -240,6 +267,10 @@ fn createWindowRenderer(options: InitOptions) !struct {
                 try toErr(c.SDL_SetNumberProperty(props, c.SDL_PROP_WINDOW_CREATE_X_NUMBER, g.x), "SDL_SetNumberProperty in initWindow");
                 try toErr(c.SDL_SetNumberProperty(props, c.SDL_PROP_WINDOW_CREATE_Y_NUMBER, g.y), "SDL_SetNumberProperty in initWindow");
             }
+        } else if (options.position) |p| {
+            const what = "SDL_SetNumberProperty in initWindow";
+            try toErr(c.SDL_SetNumberProperty(props, c.SDL_PROP_WINDOW_CREATE_X_NUMBER, @trunc(p.x)), what);
+            try toErr(c.SDL_SetNumberProperty(props, c.SDL_PROP_WINDOW_CREATE_Y_NUMBER, @trunc(p.y)), what);
         }
 
         try toErr(c.SDL_SetStringProperty(props, c.SDL_PROP_WINDOW_CREATE_TITLE_STRING, options.title), "SDL_SetStringProperty in initWindow");
@@ -255,6 +286,8 @@ fn createWindowRenderer(options: InitOptions) !struct {
         var y: c_int = c.SDL_WINDOWPOS_UNDEFINED;
         if (saved_geometry) |g| {
             w, h, x, y = .{ g.w, g.h, g.x, g.y };
+        } else if (options.position) |p| {
+            x, y = .{ @trunc(p.x), @trunc(p.y) };
         }
         break :sdl2_win c.SDL_CreateWindow(
             options.title,
@@ -767,6 +800,14 @@ pub fn windowStateSet(self: *SDLBackend, _: *dvui.Window, state: dvui.enums.Wind
             _ = c.SDL_SetWindowFullscreen(self.window, if (sdl3) false else 0);
             _ = c.SDL_RestoreWindow(self.window);
         },
+    }
+}
+
+pub fn raise(self: *SDLBackend, _: *dvui.Window) void {
+    if (sdl3) {
+        toErr(c.SDL_RaiseWindow(self.window), "SDL_RaiseWindow in raise") catch {};
+    } else {
+        c.SDL_RaiseWindow(self.window);
     }
 }
 
@@ -2770,6 +2811,8 @@ pub fn main(main_init: std.process.Init) !u8 {
         .io = init_opts.io orelse main_init.io,
         .environ_map = main_init.environ_map,
         .size = init_opts.size,
+        .position = init_opts.position,
+        .app_id = init_opts.app_id,
         .min_size = init_opts.min_size,
         .max_size = init_opts.max_size,
         .vsync = init_opts.vsync,
@@ -2872,6 +2915,8 @@ fn appInit(appstate: ?*?*anyopaque, argc: c_int, argv: ?[*:null]?[*:0]u8) callco
     appState.back = initWindow(.{
         .io = appState.io,
         .size = init_opts.size,
+        .position = init_opts.position,
+        .app_id = init_opts.app_id,
         .min_size = init_opts.min_size,
         .max_size = init_opts.max_size,
         .vsync = init_opts.vsync,
@@ -3043,6 +3088,26 @@ fn appIterate(_: ?*anyopaque) callconv(.c) c.SDL_AppResult {
     appState.no_wait = false;
 
     return c.SDL_APP_CONTINUE;
+}
+
+test "the program is named to SDL by the app id and the name given" {
+    if (!sdl3) return error.SkipZigTest;
+    var back = try initWindow(.{
+        .io = std.testing.io,
+        .size = .{ .w = 300, .h = 200 },
+        .vsync = false,
+        .title = "",
+        .app = "Named",
+        .app_id = "org.example.Named",
+        .org = "",
+        .hidden = true,
+        .persist_window_geometry = false,
+    });
+    defer back.deinit();
+    const id = c.SDL_GetAppMetadataProperty(c.SDL_PROP_APP_METADATA_IDENTIFIER_STRING) orelse return error.NoId;
+    try std.testing.expectEqualStrings("org.example.Named", std.mem.span(id));
+    const name = c.SDL_GetAppMetadataProperty(c.SDL_PROP_APP_METADATA_NAME_STRING) orelse return error.NoName;
+    try std.testing.expectEqualStrings("Named", std.mem.span(name));
 }
 
 test {
