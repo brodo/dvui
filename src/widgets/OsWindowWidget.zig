@@ -62,10 +62,16 @@ pub const InitOptions = struct {
     /// content of a PNG image (or any other format stb_image can load)
     /// tip: use @embedFile
     icon: ?[]const u8 = null,
-    /// Initial size of the os window.
-    // FIXME : this doesn't seem to work as expected
-    // Because it does not override the remembered geometry...
+    /// Initial size of the os window. A geometry the backend remembered for this window
+    /// takes precedence (see `persist_geometry`).
     size: ?dvui.Size = null,
+    /// Where the os window opens: its top left corner in the system's screen coordinates.
+    /// Null lets the system place it. A remembered geometry takes precedence.
+    position: ?dvui.Point = null,
+    /// Whether the backend remembers the window's place and size across runs and restores
+    /// them; null takes the parent window's setting. A program that keeps them itself sets
+    /// this to false, and gives them by `size` and `position`.
+    persist_geometry: ?bool = null,
     /// Set the minimum size of the window
     min_size: ?dvui.Size = null,
     /// Set the maximum size of the window
@@ -78,6 +84,11 @@ pub const InitOptions = struct {
 /// Close the child Os Window context, effectively rendering it.
 pub fn deinit(self: OsWindowWidget) void {
     self.child.end_micros = self.child.dvui_win.end(.{}) catch unreachable;
+}
+
+/// Bring the os window to the front and give it the keyboard focus. See `dvui.Window.raise`.
+pub fn raise(self: OsWindowWidget) void {
+    self.child.dvui_win.raise();
 }
 
 /// Access the inner's WidgetData
@@ -160,14 +171,15 @@ pub fn init(
 /// This prevent a small code error to turn into a Window Fork Bomb as it happend to
 ///  me a few times while developping the feature.
 ///
-/// If you have a legit use case for more windows, you can change this.
+/// If you have a legit use case for more windows, you can change this, or set it to null
+/// for no limit, as a program that opens a window for each document does.
 ///  See https://github.com/david-vanderson/dvui/issues/883
-pub var max_os_windows: u32 = 5;
+pub var max_os_windows: ?u32 = 5;
 var os_window_count: u32 = 0;
 
 // See `max_os_windows`
 fn tooManyWindows() bool {
-    if (os_window_count < max_os_windows) {
+    if (max_os_windows == null or os_window_count < max_os_windows.?) {
         os_window_count += 1;
         return false;
     }
@@ -175,12 +187,88 @@ fn tooManyWindows() bool {
         dvui.log.warn(
             \\Won't open more than {} OS window. Falling back to FloatingWindow.
             \\  This safety prevents windows fork bombs while hacking on multi os windows. 
-            \\  You can change the allowed max with `dvui.OsWindowWidget.max_os_windows = X`;
-        , .{max_os_windows});
+            \\  You can change the allowed max with `dvui.OsWindowWidget.max_os_windows = X`, or set it to null;
+        , .{max_os_windows.?});
     } else {
-        dvui.log.info("Cannot spawn more than {} OS windows. Falling back to floating window", .{max_os_windows});
+        dvui.log.info("Cannot spawn more than {} OS windows. Falling back to floating window", .{max_os_windows.?});
     }
     return true;
+}
+
+test "eight OS windows open with the size, place and least size given, and one is raised" {
+    if (!Backend.support_child_os_wins) return error.SkipZigTest;
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    const max = max_os_windows;
+    max_os_windows = null;
+    defer max_os_windows = max;
+
+    const Temp = struct {
+        var raise_third = false;
+        // the backends, which stay where they are as the map of the windows grows
+        var opened: [8]?*dvui.backend = @splat(null);
+
+        fn size(i: usize) dvui.Size {
+            return .{ .w = @floatFromInt(200 + 10 * i), .h = 150 };
+        }
+
+        fn frame() !dvui.App.Result {
+            for (&opened, 0..) |*o, i| {
+                var os_win = try dvui.osWindow(@src(), .{
+                    .title = "a window",
+                    .size = size(i),
+                    .position = .{ .x = @floatFromInt(40 * i), .y = 60 },
+                    .min_size = .{ .w = 100, .h = 80 },
+                    .persist_geometry = false,
+                    .hidden = true,
+                }, .{ .id_extra = i });
+                defer os_win.deinit();
+                o.* = os_win.child.backend;
+                if (i == 2 and raise_third) {
+                    raise_third = false;
+                    os_win.raise();
+                }
+                dvui.labelNoFmt(@src(), "in a window", .{}, .{});
+            }
+            return .ok;
+        }
+    };
+
+    try dvui.testing.settle(Temp.frame);
+    try std.testing.expectEqual(8, dvui.currentWindow().child_os_wins.count());
+
+    if (dvui.backend.kind == .sdl3) {
+        const c = dvui.backend.c;
+        for (Temp.opened, 0..) |o, i| {
+            const window = o.?.window;
+            const scale = c.SDL_GetDisplayContentScale(c.SDL_GetDisplayForWindow(window));
+            var w: c_int, var h: c_int = .{ 0, 0 };
+            try std.testing.expect(c.SDL_GetWindowSize(window, &w, &h));
+            const given = Temp.size(i).scale(if (scale == 0) 1 else scale, dvui.Size);
+            try std.testing.expectEqual(@as(c_int, @trunc(given.w)), w);
+            try std.testing.expectEqual(@as(c_int, @trunc(given.h)), h);
+            var x: c_int, var y: c_int = .{ 0, 0 };
+            try std.testing.expect(c.SDL_GetWindowPosition(window, &x, &y));
+            try std.testing.expectEqual(@as(c_int, @intCast(40 * i)), x);
+            try std.testing.expectEqual(60, y);
+            try std.testing.expect(c.SDL_GetWindowMinimumSize(window, &w, &h));
+            try std.testing.expectEqual(@as(c_int, @trunc(100 * (if (scale == 0) 1 else scale))), w);
+        }
+    }
+
+    Temp.raise_third = true;
+    try dvui.testing.settle(Temp.frame);
+    try std.testing.expect(!Temp.raise_third);
+    try std.testing.expectEqual(8, dvui.currentWindow().child_os_wins.count());
+}
+
+test "a raise reaches the window's backend" {
+    if (dvui.backend.kind != .testing) return error.SkipZigTest;
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    try std.testing.expectEqual(0, t.backend.raises);
+    t.window.raise();
+    try std.testing.expectEqual(1, t.backend.raises);
 }
 
 const std = @import("std");

@@ -342,6 +342,16 @@ pub fn windowStateSet(self: Backend, window: *dvui.Window, state: dvui.enums.Win
     }
 }
 
+/// Bring the OS window to the front and give it the keyboard focus. The system may refuse
+/// to, as Wayland compositors do for a program that has no window in front.
+pub fn raise(self: Backend, window: *dvui.Window) void {
+    if (comptime @hasDecl(Implementation, "raise")) {
+        self.impl.raise(window);
+    } else {
+        dvui.log.debug("raise: unimplemented in backend {s}", .{@tagName(kind)});
+    }
+}
+
 // We need a comptime support flag per Backend, and the argument type is not obvious at call site so
 // check expectation while we are at it.
 pub const support_child_os_wins = if (@hasDecl(Implementation, "initWindowSecondary"))

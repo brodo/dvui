@@ -10,6 +10,8 @@ size_pixels: dvui.Size.Physical,
 time: i128 = 0,
 clipboard: ?[]const u8 = null,
 paste_requested: bool = false,
+/// How many times `raise` was called
+raises: u32 = 0,
 
 pub const kind: dvui.enums.Backend = .testing;
 
@@ -185,6 +187,10 @@ pub fn prefersReducedMotion(_: *@This()) bool {
 /// are using waitTime() or some other method of waiting until a new
 /// event comes in.
 pub fn refresh(_: *TestingBackend) void {}
+
+pub fn raise(self: *TestingBackend, _: *dvui.Window) void {
+    self.raises += 1;
+}
 pub fn backend(self: *TestingBackend) dvui.Backend {
     return dvui.Backend.init(self);
 }
