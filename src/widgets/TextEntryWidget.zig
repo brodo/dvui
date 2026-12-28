@@ -1038,6 +1038,26 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                 break :blk;
             }
 
+            if (self.init_opts.multiline and (ke.action == .down or ke.action == .repeat)) {
+                const Move = struct { name: []const u8, down: bool, select: bool, page: bool };
+                const moves = [_]Move{
+                    .{ .name = "paragraph_up", .down = false, .select = false, .page = false },
+                    .{ .name = "paragraph_down", .down = true, .select = false, .page = false },
+                    .{ .name = "paragraph_up_select", .down = false, .select = true, .page = false },
+                    .{ .name = "paragraph_down_select", .down = true, .select = true, .page = false },
+                    .{ .name = "page_up", .down = false, .select = false, .page = true },
+                    .{ .name = "page_down", .down = true, .select = false, .page = true },
+                    .{ .name = "page_up_select", .down = false, .select = true, .page = true },
+                    .{ .name = "page_down_select", .down = true, .select = true, .page = true },
+                };
+                for (moves) |m| {
+                    if (!ke.matchBind(m.name)) continue;
+                    e.handle(@src(), self.data());
+                    if (m.page) self.movePage(m.down, m.select) else self.moveParagraph(m.down, m.select);
+                    break :blk;
+                }
+            }
+
             if (self.init_opts.multiline and (ke.action == .down or ke.action == .repeat) and ke.matchBind("char_up")) {
                 e.handle(@src(), self.data());
                 if (self.textLayout.sel_move == .none) {
@@ -1259,7 +1279,7 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
             switch (e.evt.key.code) {
                 .escape => {}, // used to exit a popup
                 .enter => if (self.init_opts.multiline or !self.init_opts.pass_enter) e.handle(@src(), self.data()),
-                .page_up, .page_down => {}, // handled by scroll container
+                .page_up, .page_down => {}, // those the text leaves scroll the scroll container
                 else => {
                     // Mark all remaining key events as handled. This allows
                     // having keybinds (like "d") that overlap with normal
@@ -1273,6 +1293,55 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
             }
         }
     }
+}
+
+/// The start of the paragraph before `at`: of the paragraph `at` is in, or
+/// where `at` is its start, of the one before it.  A paragraph ends with a
+/// newline.
+pub fn paragraphStartBefore(text: []const u8, at: usize) usize {
+    var i = @min(at, text.len);
+    if (i > 0 and text[i - 1] == '\n') i -= 1;
+    return if (std.mem.findScalarLast(u8, text[0..i], '\n')) |nl| nl + 1 else 0;
+}
+
+/// The start of the paragraph after the one `at` is in, or the end of `text`
+/// where it is the last.
+pub fn paragraphStartAfter(text: []const u8, at: usize) usize {
+    return if (std.mem.findScalarPos(u8, text, @min(at, text.len), '\n')) |nl| nl + 1 else text.len;
+}
+
+/// Move the cursor to the start of the paragraph before it, or after it if
+/// `down`, as the keybinds "paragraph_up" and "paragraph_down" do, extending
+/// the selection if `select`.
+pub fn moveParagraph(self: *TextEntryWidget, down: bool, select: bool) void {
+    const sel = self.textLayout.selectionGet(self.len);
+    const txt = self.text[0..self.len];
+    const to = if (down) paragraphStartAfter(txt, sel.cursor) else paragraphStartBefore(txt, sel.cursor);
+    sel.moveCursor(to, select);
+    self.textLayout.scroll_to_cursor = true;
+    dvui.refresh(null, @src(), self.data().id);
+}
+
+/// Move the cursor a page of lines up, or down if `down`, and scroll the text
+/// as far, as the keybinds "page_up" and "page_down" do, extending the
+/// selection if `select`.  A page is the lines the entry shows, at least one.
+pub fn movePage(self: *TextEntryWidget, down: bool, select: bool) void {
+    const line_height = self.textLayout.data().options.fontGet().lineHeight();
+    const shown = if (line_height > 0) @floor(self.scroll.si.viewport.h / line_height) else 1;
+    const lines: i16 = @intFromFloat(std.math.clamp(shown, 1, 1000));
+
+    const tl = &self.textLayout;
+    if (tl.sel_move == .none) tl.sel_move = .{ .cursor_updown = .{ .select = select } };
+    if (tl.sel_move == .cursor_updown) {
+        if (down) {
+            tl.sel_move.cursor_updown.count +|= lines;
+        } else {
+            tl.sel_move.cursor_updown.count -|= lines;
+        }
+        const by = @as(f32, @floatFromInt(lines)) * line_height;
+        self.scroll.si.scrollByOffset(.vertical, if (down) by else -by);
+    }
+    dvui.refresh(null, @src(), self.data().id);
 }
 
 /// Ask the backend for the clipboard's text, which arrives as a text event
@@ -2031,4 +2100,197 @@ test "a character typed and filtered out leaves nothing to undo" {
     try dvui.testing.pressKey(.y, .lcontrol);
     try dvui.testing.settle(Local.frame);
     try std.testing.expectEqualStrings("123", Local.text);
+}
+
+test "paragraphStartBefore and paragraphStartAfter" {
+    const txt = "ab\ncd\n\nef";
+    try std.testing.expectEqual(0, paragraphStartBefore(txt, 0));
+    try std.testing.expectEqual(0, paragraphStartBefore(txt, 2));
+    try std.testing.expectEqual(0, paragraphStartBefore(txt, 3));
+    try std.testing.expectEqual(3, paragraphStartBefore(txt, 5));
+    try std.testing.expectEqual(3, paragraphStartBefore(txt, 6));
+    try std.testing.expectEqual(6, paragraphStartBefore(txt, 7));
+    try std.testing.expectEqual(7, paragraphStartBefore(txt, 9));
+    try std.testing.expectEqual(3, paragraphStartAfter(txt, 0));
+    try std.testing.expectEqual(3, paragraphStartAfter(txt, 2));
+    try std.testing.expectEqual(6, paragraphStartAfter(txt, 3));
+    try std.testing.expectEqual(7, paragraphStartAfter(txt, 6));
+    try std.testing.expectEqual(9, paragraphStartAfter(txt, 7));
+    try std.testing.expectEqual(9, paragraphStartAfter(txt, 9));
+}
+
+/// A multiline entry for the tests of the moves of the cursor, its text set
+/// by `set` and what it shows read after each frame.
+const MoveTest = struct {
+    var text: []const u8 = "";
+    var sel: TextLayoutWidget.Selection = .{};
+    var set: ?[]const u8 = null;
+    var scroll_y: f32 = 0;
+    var page_lines: f32 = 0;
+
+    fn frame() !dvui.App.Result {
+        var entry: TextEntryWidget = undefined;
+        entry.init(@src(), .{ .multiline = true }, .{
+            .tag = "entry",
+            .min_size_content = .{ .w = 200, .h = 100 },
+            .max_size_content = .{ .w = 200, .h = 100 },
+        });
+        if (set) |s| entry.textSet(s, false);
+        set = null;
+        entry.processEvents();
+        entry.draw();
+        text = entry.textGet();
+        sel = entry.textLayout.selection.*;
+        scroll_y = entry.scroll.si.viewport.y;
+        page_lines = @floor(entry.scroll.si.viewport.h / entry.textLayout.data().options.fontGet().lineHeight());
+        entry.deinit();
+        return .ok;
+    }
+    fn press(code: dvui.enums.Key, mod: dvui.enums.Mod) !void {
+        try dvui.testing.pressKey(code, mod);
+        try dvui.testing.settle(frame);
+    }
+    fn typeChars(s: []const u8) !void {
+        for (s) |c| {
+            try dvui.testing.writeText(&.{c});
+            try dvui.testing.settle(frame);
+        }
+    }
+    fn start(txt: []const u8) !void {
+        try dvui.testing.settle(frame);
+        try press(.tab, .none);
+        try dvui.testing.expectFocused("entry");
+        set = txt;
+        try dvui.testing.settle(frame);
+        try press(.home, .lcontrol);
+    }
+    fn expectCursor(at: usize) !void {
+        try std.testing.expectEqual(at, sel.cursor);
+        try std.testing.expectEqual(at, sel.start);
+        try std.testing.expectEqual(at, sel.end);
+    }
+    fn expectSelected(start_at: usize, end_at: usize, cursor_at: usize) !void {
+        try std.testing.expectEqual(start_at, sel.start);
+        try std.testing.expectEqual(end_at, sel.end);
+        try std.testing.expectEqual(cursor_at, sel.cursor);
+    }
+};
+
+test "Ctrl+Up and Ctrl+Down move by paragraph, with Shift selecting" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    var ctrl_shift: dvui.enums.Mod = .lcontrol;
+    ctrl_shift.combine(.lshift);
+
+    // paragraphs start at 0, 3, 6 (an empty one) and 7; the text ends at 9
+    try MoveTest.start("ab\ncd\n\nef");
+    for ([_]usize{ 3, 6, 7, 9, 9 }) |at| {
+        try MoveTest.press(.down, .lcontrol);
+        try MoveTest.expectCursor(at);
+    }
+    for ([_]usize{ 7, 6, 3, 0, 0 }) |at| {
+        try MoveTest.press(.up, .lcontrol);
+        try MoveTest.expectCursor(at);
+    }
+
+    // from within a paragraph, up goes to its start
+    try MoveTest.press(.down, .lcontrol);
+    try MoveTest.press(.right, .none);
+    try MoveTest.expectCursor(4);
+    try MoveTest.press(.up, .lcontrol);
+    try MoveTest.expectCursor(3);
+
+    // Shift extends the selection from where it started, back past it too
+    try MoveTest.press(.down, ctrl_shift);
+    try MoveTest.press(.down, ctrl_shift);
+    try MoveTest.expectSelected(3, 7, 7);
+    try MoveTest.press(.up, ctrl_shift);
+    try MoveTest.expectSelected(3, 6, 6);
+    try MoveTest.press(.up, ctrl_shift);
+    try MoveTest.press(.up, ctrl_shift);
+    try MoveTest.expectSelected(0, 3, 0);
+
+    // a move without Shift drops the selection
+    try MoveTest.press(.down, .lcontrol);
+    try MoveTest.expectCursor(3);
+}
+
+test "a move by paragraph ends a step of typing" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    try MoveTest.start("one\ntwo");
+    try MoveTest.press(.end, .lcontrol);
+    try MoveTest.typeChars("xy");
+    try MoveTest.press(.up, .lcontrol);
+    try MoveTest.expectCursor(4);
+    try MoveTest.typeChars("z");
+    try std.testing.expectEqualStrings("one\nztwoxy", MoveTest.text);
+    try MoveTest.press(.z, .lcontrol);
+    try std.testing.expectEqualStrings("one\ntwoxy", MoveTest.text);
+    try MoveTest.press(.z, .lcontrol);
+    try std.testing.expectEqualStrings("one\ntwo", MoveTest.text);
+}
+
+test "Page Up and Page Down move the cursor a page and scroll with it" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    // fifty lines of four bytes each: "l00\n" "l01\n" ...
+    var buf: [200]u8 = undefined;
+    for (0..50) |i| _ = try std.fmt.bufPrint(buf[i * 4 ..][0..4], "l{d:0>2}\n", .{i});
+    try MoveTest.start(buf[0..199]);
+
+    try MoveTest.press(.page_down, .none);
+    const page: usize = @intFromFloat(MoveTest.page_lines);
+    try std.testing.expect(page >= 1 and page < 49);
+    try MoveTest.expectCursor(page * 4);
+    try std.testing.expect(MoveTest.scroll_y > 0);
+
+    try MoveTest.press(.page_down, .none);
+    try MoveTest.expectCursor(2 * page * 4);
+    try MoveTest.press(.page_up, .none);
+    try MoveTest.expectCursor(page * 4);
+    try MoveTest.press(.page_up, .none);
+    try MoveTest.expectCursor(0);
+    try std.testing.expectEqual(0, MoveTest.scroll_y);
+
+    // Shift extends the selection
+    try MoveTest.press(.page_down, .lshift);
+    try MoveTest.expectSelected(0, page * 4, page * 4);
+    try MoveTest.press(.page_up, .lshift);
+    try MoveTest.expectCursor(0);
+
+    // past the last line the cursor stops at the end, before the first on the
+    // first line, where it keeps its place across: at most after "l49"
+    for (0..50) |_| try MoveTest.press(.page_down, .none);
+    try MoveTest.expectCursor(199);
+    for (0..50) |_| try MoveTest.press(.page_up, .none);
+    try std.testing.expect(MoveTest.sel.cursor <= 3);
+    try MoveTest.expectCursor(MoveTest.sel.cursor);
+}
+
+test "Mac's keys: Option+Page Down moves the cursor, Page Down alone scrolls" {
+    var t = try dvui.testing.init(.{ .window_init_opts = .{ .keybinds = .mac } });
+    defer t.deinit();
+
+    var buf: [200]u8 = undefined;
+    for (0..50) |i| _ = try std.fmt.bufPrint(buf[i * 4 ..][0..4], "l{d:0>2}\n", .{i});
+    try MoveTest.start(buf[0..199]);
+    try MoveTest.press(.up, .lcommand);
+    try MoveTest.press(.down, .none);
+    try MoveTest.expectCursor(4);
+
+    const page: usize = @intFromFloat(MoveTest.page_lines);
+    try MoveTest.press(.page_down, .lalt);
+    try MoveTest.expectCursor(4 + page * 4);
+    try MoveTest.press(.page_up, .lshift);
+    try MoveTest.expectSelected(4, 4 + page * 4, 4);
+
+    // Page Down alone scrolls and leaves the cursor
+    try MoveTest.press(.up, .lcommand);
+    try MoveTest.press(.page_down, .none);
+    try MoveTest.expectCursor(0);
+    try std.testing.expect(MoveTest.scroll_y > 0);
 }

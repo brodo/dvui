@@ -347,6 +347,16 @@ pub fn init(
                 try self.keybinds.putNoClobber(self.gpa, "char_up_select",   .{ .key = .up,   .shift = true });
                 try self.keybinds.putNoClobber(self.gpa, "char_down_select", .{ .key = .down, .shift = true });
 
+                try self.keybinds.putNoClobber(self.gpa, "paragraph_up",          .{ .key = .up,   .shift = false, .control = true });
+                try self.keybinds.putNoClobber(self.gpa, "paragraph_down",        .{ .key = .down, .shift = false, .control = true });
+                try self.keybinds.putNoClobber(self.gpa, "paragraph_up_select",   .{ .key = .up,   .shift = true,  .control = true });
+                try self.keybinds.putNoClobber(self.gpa, "paragraph_down_select", .{ .key = .down, .shift = true,  .control = true });
+
+                try self.keybinds.putNoClobber(self.gpa, "page_up",          .{ .key = .page_up,   .shift = false, .control = false });
+                try self.keybinds.putNoClobber(self.gpa, "page_down",        .{ .key = .page_down, .shift = false, .control = false });
+                try self.keybinds.putNoClobber(self.gpa, "page_up_select",   .{ .key = .page_up,   .shift = true,  .control = false });
+                try self.keybinds.putNoClobber(self.gpa, "page_down_select", .{ .key = .page_down, .shift = true,  .control = false });
+
                 try self.keybinds.putNoClobber(self.gpa, "delete_prev_word",     .{ .key = .backspace, .control = true, .shift = false });
                 try self.keybinds.putNoClobber(self.gpa, "delete_next_word",     .{ .key = .delete,    .control = true, .shift = false });
                 try self.keybinds.putNoClobber(self.gpa, "delete_to_line_start", .{ .key = .backspace, .control = true, .shift = true });
@@ -393,6 +403,12 @@ pub fn init(
                 try self.keybinds.putNoClobber(self.gpa, "char_down",        .{ .key = .down, .shift = false, .command = false });
                 try self.keybinds.putNoClobber(self.gpa, "char_up_select",   .{ .key = .up,   .shift = true,  .command = false });
                 try self.keybinds.putNoClobber(self.gpa, "char_down_select", .{ .key = .down, .shift = true,  .command = false });
+
+                // Page Up and Page Down alone scroll and leave the caret, as in Cocoa
+                try self.keybinds.putNoClobber(self.gpa, "page_up",          .{ .key = .page_up,   .shift = false, .alt = true });
+                try self.keybinds.putNoClobber(self.gpa, "page_down",        .{ .key = .page_down, .shift = false, .alt = true });
+                try self.keybinds.putNoClobber(self.gpa, "page_up_select",   .{ .key = .page_up,   .shift = true });
+                try self.keybinds.putNoClobber(self.gpa, "page_down_select", .{ .key = .page_down, .shift = true });
 
                 try self.keybinds.putNoClobber(self.gpa, "delete_prev_word",     .{ .key = .backspace, .alt = true });
                 try self.keybinds.putNoClobber(self.gpa, "delete_next_word",     .{ .key = .delete,    .alt = true });

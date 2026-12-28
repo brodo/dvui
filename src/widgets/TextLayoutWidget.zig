@@ -226,7 +226,7 @@ sel_move: union(enum) {
     // - this can be pipelined, so we might get more count on the same frame 2
     // we are adjusting for the previous count
     cursor_updown: struct {
-        count: i8 = 0, // positive is down (get this on frame 1, set pt/line once we see the cursor)
+        count: i16 = 0, // lines, positive is down (get this on frame 1, set pt/line once we see the cursor)
         updown: ?CursorUpDown = null, // get this on frame 2
         select: bool = true, // false - move cursor, true - change selection
     },
