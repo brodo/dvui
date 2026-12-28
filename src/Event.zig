@@ -148,6 +148,13 @@ pub const Mouse = struct {
 
     mod: enums.Mod,
 
+    /// For a `.press` and a `.release`: which click of a run this is, 1 for a
+    /// single click, 2 for a double, 3 for a triple, and on.  A release has the
+    /// count of the press it ends.  The count is the system's where the backend
+    /// gives it, and otherwise dvui's, by `dvui.Window.click_interval_ns` and
+    /// `dvui.Window.click_distance`.  0 for every other action.
+    clicks: u8 = 0,
+
     p: dvui.Point.Physical,
     floating_win: dvui.Id,
 };
