@@ -92,7 +92,24 @@ pub const InitOptions = struct {
     /// is left unhandled, so that what holds the entry acts on it too, as a
     /// dialog presses its default button (see `FloatingWindowWidget.keyUnhandled`).
     pass_enter: bool = false,
+
+    /// Where the changes made in the entry are kept, to be undone and redone
+    /// by the keybinds "undo" and "redo" and by `undo` and `redo`.
+    undo: Undo = .{ .internal = .{} },
+
+    pub const Undo = union(enum) {
+        /// Keep no history: the keybinds "undo" and "redo" are left
+        /// unhandled, for what holds the entry.
+        none,
+        /// A history the entry keeps for as long as it is shown.
+        internal: TextEditHistory.Options,
+        /// A history the program keeps, as for an entry that shows one text
+        /// and then another and keeps the history of each.
+        history: *TextEditHistory,
+    };
 };
+
+pub const TextEditHistory = dvui.TextEditHistory;
 
 wd: WidgetData,
 prevClip: Rect.Physical = undefined,
@@ -113,6 +130,16 @@ text_changed_start: usize = std.math.maxInt(usize),
 text_changed_end: usize = 0, // index of bytes before edits (so matches previous frame)
 text_changed_added: i64 = 0, // bytes added
 edited_outside_last_frame: *bool = undefined,
+
+/// The history of the changes, null for `InitOptions.Undo.none`.
+history: ?*TextEditHistory = null,
+/// While true, changes are not told to `history`, as when it is itself undone.
+history_paused: bool = false,
+/// The selection before the change told next, where it isn't the selection
+/// as it stands, as `textReplace` selects all first.
+history_sel_before: ?TextEditHistory.Selection = null,
+/// Set by `paste` until the text pasted arrives, which is a step of its own.
+paste_pending: *bool = undefined,
 
 /// It's expected to call this when `self` is `undefined`
 pub fn init(self: *TextEntryWidget, src: std.builtin.SourceLocation, init_opts: InitOptions, opts: Options) void {
@@ -183,6 +210,15 @@ pub fn init(self: *TextEntryWidget, src: std.builtin.SourceLocation, init_opts: 
     };
 
     self.data().register();
+
+    self.paste_pending = dvui.dataGetPtrDefault(null, self.data().id, "_paste_pending", bool, false);
+    self.history = switch (init_opts.undo) {
+        .none => null,
+        .history => |h| h,
+        .internal => |o| internalHistory(self.data().id, o),
+    };
+    // a text the program changed since the last frame leaves no history to undo
+    if (self.history) |h| h.check(self.text[0..self.len]);
 
     dvui.tabIndexSet(self.data().id, self.data().options.tab_index, self.data().rectScale().r);
 
@@ -590,25 +626,54 @@ pub fn getText(self: *const TextEntryWidget) []u8 {
     return self.textGet();
 }
 
+/// Set the text anew, dropping the history of its changes.
 pub fn textSet(self: *TextEntryWidget, text: []const u8, selected: bool) void {
     self.textLayout.selection.selectAll();
+    self.history_paused = true;
     self.textTyped(text, selected);
+    self.history_paused = false;
+    if (self.history) |h| h.clear();
 
     // setting the text programatically should not scroll
     self.textLayout.scroll_to_cursor_next_frame = false;
 }
 
+/// Set the text as one step that can be undone, which brings back the text
+/// and the selection before it.
+pub fn textReplace(self: *TextEntryWidget, text: []const u8, selected: bool) void {
+    self.history_sel_before = historySelection(self.textLayout.selectionGet(self.len).*);
+    self.textLayout.selection.selectAll();
+    self.textInsert(text, selected, .other);
+    self.history_sel_before = null;
+    if (self.history) |h| h.seal();
+
+    // setting the text programatically should not scroll
+    self.textLayout.scroll_to_cursor_next_frame = false;
+}
+
+/// Insert `new` at the cursor, replacing the selection, as typed: one
+/// character joins a run of typing in the history, more are a step.
 pub fn textTyped(self: *TextEntryWidget, new: []const u8, selected: bool) void {
+    self.textInsert(new, selected, typedKind(new));
+}
+
+fn typedKind(new: []const u8) TextEditHistory.Kind {
+    if (new.len == 0) return .other;
+    const n = std.unicode.utf8ByteSequenceLength(new[0]) catch return .other;
+    return if (n == new.len) .typing else .other;
+}
+
+/// Insert `new` like `textTyped`, told to the history as `kind`.
+fn textInsert(self: *TextEntryWidget, text: []const u8, selected: bool, kind: TextEditHistory.Kind) void {
     // strip out carriage returns, which we get from copy/paste on windows
-    if (std.mem.findScalar(u8, new, '\r')) |idx| {
-        self.textTyped(new[0..idx], selected);
-        self.textTyped(new[idx + 1 ..], selected);
-        return;
-    }
+    const new = without(text, '\r');
 
     var sel = self.textLayout.selectionGet(self.len);
+    var insert_kind = kind;
     if (!sel.empty()) {
         // delete selection
+        self.historyChange(sel.start, sel.end, "", .caret(sel.start), kind);
+        insert_kind = .join;
         self.textChangedRemoved(sel.start, sel.end);
         @memmove(self.text[sel.start..][0 .. self.len - sel.end], self.text[sel.end..self.len]);
         self.len -= (sel.end - sel.start);
@@ -669,6 +734,12 @@ pub fn textTyped(self: *TextEntryWidget, new: []const u8, selected: bool) void {
         }
     }
 
+    const sel_after: TextEditHistory.Selection = if (selected)
+        .{ .start = sel.cursor, .cursor = sel.cursor + new_len, .end = sel.cursor + new_len }
+    else
+        .caret(sel.cursor + new_len);
+    self.historyChange(sel.cursor, sel.cursor, new[0..new_len], sel_after, insert_kind);
+
     // make room if we can
     if (new_len > 0 and sel.cursor + new_len < self.text.len) {
         @memmove(self.text[sel.cursor + new_len ..][0 .. self.len - sel.cursor], self.text[sel.cursor..self.len]);
@@ -707,6 +778,8 @@ pub fn filterIn(self: *TextEntryWidget, filter_chars: []const u8) void {
     if (filter_chars.len == 0) {
         return;
     }
+    const old = self.historyCopy();
+    defer self.historyFiltered(old);
 
     var i: usize = 0;
     var j: usize = 0;
@@ -738,6 +811,8 @@ pub fn filterOut(self: *TextEntryWidget, needle: []const u8) void {
     if (needle.len == 0) {
         return;
     }
+    const old = self.historyCopy();
+    defer self.historyFiltered(old);
 
     var i: usize = 0;
     var j: usize = 0;
@@ -836,6 +911,19 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                 e.handle(@src(), self.data());
                 dvui.tabIndexPrev(e.num);
                 break :blk;
+            }
+
+            if (self.history != null and (ke.action == .down or ke.action == .repeat)) {
+                if (ke.matchBind("undo")) {
+                    e.handle(@src(), self.data());
+                    self.undo();
+                    break :blk;
+                }
+                if (ke.matchBind("redo")) {
+                    e.handle(@src(), self.data());
+                    self.redo();
+                    break :blk;
+                }
             }
 
             if (ke.action == .down and ke.matchBind("paste")) {
@@ -979,6 +1067,7 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                         var sel = self.textLayout.selectionGet(self.len);
                         if (!sel.empty()) {
                             // just delete selection
+                            self.historyChange(sel.start, sel.end, "", .caret(sel.start), .other);
                             self.textChangedRemoved(sel.start, sel.end);
                             @memmove(self.text[sel.start..][0 .. self.len - sel.end], self.text[sel.end..self.len]);
                             self.setLen(self.len - (sel.end - sel.start));
@@ -993,6 +1082,7 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                             sel.cursor = if (std.mem.findLastAny(u8, self.text[0..oldcur], "\n")) |nl| nl + 1 else 0;
 
                             // delete from sel.cursor to oldcur
+                            self.historyChange(sel.cursor, oldcur, "", .caret(sel.cursor), .other);
                             if (sel.cursor != oldcur) self.textChangedRemoved(sel.cursor, oldcur);
                             @memmove(self.text[sel.cursor..][0 .. self.len - oldcur], self.text[oldcur..self.len]);
                             self.setLen(self.len - (oldcur - sel.cursor));
@@ -1016,6 +1106,7 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                             }
 
                             // delete from sel.cursor to oldcur
+                            self.historyChange(sel.cursor, oldcur, "", .caret(sel.cursor), .other);
                             if (sel.cursor != oldcur) self.textChangedRemoved(sel.cursor, oldcur);
                             @memmove(self.text[sel.cursor..][0 .. self.len - oldcur], self.text[oldcur..self.len]);
                             self.setLen(self.len - (oldcur - sel.cursor));
@@ -1031,6 +1122,8 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                             // does not have the pattern 10xxxxxx.
                             var i: usize = 1;
                             while (sel.cursor - i > 0 and self.text[sel.cursor - i] & 0xc0 == 0x80) : (i += 1) {}
+                            const at = sel.cursor - i;
+                            self.historyChange(at, sel.cursor, "", .caret(at), .delete_backward);
                             self.textChangedRemoved(sel.cursor - i, sel.cursor);
                             @memmove(self.text[sel.cursor - i ..][0 .. self.len - sel.cursor], self.text[sel.cursor..self.len]);
                             self.setLen(self.len - i);
@@ -1047,6 +1140,7 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                         var sel = self.textLayout.selectionGet(self.len);
                         if (!sel.empty()) {
                             // just delete selection
+                            self.historyChange(sel.start, sel.end, "", .caret(sel.start), .other);
                             self.textChangedRemoved(sel.start, sel.end);
                             @memmove(self.text[sel.start..][0 .. self.len - sel.end], self.text[sel.end..self.len]);
                             self.setLen(self.len - (sel.end - sel.start));
@@ -1061,6 +1155,7 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                             const line_end = if (std.mem.findAny(u8, self.text[oldcur..self.len], "\n")) |rel| oldcur + rel else self.len;
 
                             // delete from oldcur to line_end
+                            self.historyChange(oldcur, line_end, "", .caret(oldcur), .other);
                             if (line_end != oldcur) self.textChangedRemoved(oldcur, line_end);
                             @memmove(self.text[oldcur..][0 .. self.len - line_end], self.text[line_end..self.len]);
                             self.setLen(self.len - (line_end - oldcur));
@@ -1085,6 +1180,7 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                             }
 
                             // delete from oldcur to sel.cursor
+                            self.historyChange(oldcur, sel.cursor, "", .caret(oldcur), .other);
                             if (sel.cursor != oldcur) self.textChangedRemoved(oldcur, sel.cursor);
                             @memmove(self.text[oldcur..][0 .. self.len - sel.cursor], self.text[sel.cursor..self.len]);
                             self.setLen(self.len - (sel.cursor - oldcur));
@@ -1099,6 +1195,7 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                             const ii = std.unicode.utf8ByteSequenceLength(self.text[sel.cursor]) catch 1;
                             const i = @min(ii, self.len - sel.cursor);
 
+                            self.historyChange(sel.cursor, sel.cursor + i, "", .caret(sel.cursor), .delete_forward);
                             self.textChangedRemoved(sel.cursor, sel.cursor + i);
                             const remaining = self.len - (sel.cursor + i);
                             @memmove(self.text[sel.cursor..][0..remaining], self.text[sel.cursor + i ..][0..remaining]);
@@ -1126,21 +1223,11 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
             switch (te.action) {
                 .value => |set| {
                     e.handle(@src(), self.data());
-                    var new = std.mem.sliceTo(set.txt, 0);
-                    if (self.init_opts.multiline) {
-                        self.textTyped(new, set.selected);
-                    } else {
-                        var i: usize = 0;
-                        while (i < new.len) {
-                            if (std.mem.findScalar(u8, new[i..], '\n')) |idx| {
-                                self.textTyped(new[i..][0..idx], set.selected);
-                                i += idx + 1;
-                            } else {
-                                self.textTyped(new[i..], set.selected);
-                                break;
-                            }
-                        }
-                    }
+                    const new = std.mem.sliceTo(set.txt, 0);
+                    // a paste is a step of its own, even of one character
+                    const kind: TextEditHistory.Kind = if (self.paste_pending.*) .other else typedKind(new);
+                    self.paste_pending.* = false;
+                    self.insertLines(new, set.selected, kind);
                 },
                 else => {},
             }
@@ -1165,6 +1252,10 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
             if (!self.init_opts.multiline and (e.evt.key.matchBind("char_up") or e.evt.key.matchBind("char_down")))
                 break :blk; // used to move focus
 
+            // without a history, undo and redo are for what holds the entry
+            if (self.history == null and (e.evt.key.matchBind("undo") or e.evt.key.matchBind("redo")))
+                break :blk;
+
             switch (e.evt.key.code) {
                 .escape => {}, // used to exit a popup
                 .enter => if (self.init_opts.multiline or !self.init_opts.pass_enter) e.handle(@src(), self.data()),
@@ -1184,30 +1275,37 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
     }
 }
 
-pub fn paste(_: *TextEntryWidget) void {
+/// Ask the backend for the clipboard's text, which arrives as a text event
+/// and is pasted as one step of the history.
+pub fn paste(self: *TextEntryWidget) void {
+    self.paste_pending.* = true;
     dvui.clipboardPasteRequest();
 }
 
 pub fn pastePrimary(self: *TextEntryWidget) void {
-    self.insertText(dvui.primarySelectionText());
+    self.insertLines(dvui.primarySelectionText(), false, .other);
 }
 
-/// Insert `text` at the cursor.
-fn insertText(self: *TextEntryWidget, text: []const u8) void {
-    if (self.init_opts.multiline) {
-        self.textTyped(text, false);
-    } else {
-        var i: usize = 0;
-        while (i < text.len) {
-            if (std.mem.findScalar(u8, text[i..], '\n')) |idx| {
-                self.textTyped(text[i..][0..idx], false);
-                i += idx + 1;
-            } else {
-                self.textTyped(text[i..], false);
-                break;
-            }
-        }
+/// Insert `text` at the cursor, told to the history as `kind`; a single
+/// line leaves out the newlines.
+fn insertLines(self: *TextEntryWidget, text: []const u8, selected: bool, kind: TextEditHistory.Kind) void {
+    self.textInsert(if (self.init_opts.multiline) text else without(text, '\n'), selected, kind);
+}
+
+/// `text` without `char`, in the frame's arena where it holds one.
+fn without(text: []const u8, char: u8) []const u8 {
+    const first = std.mem.findScalar(u8, text, char) orelse return text;
+    const out = dvui.currentWindow().arena().alloc(u8, text.len) catch |err| {
+        dvui.logError(@src(), err, "TextEntryWidget dropped the text after a {d}", .{char});
+        return text[0..first];
+    };
+    var n: usize = 0;
+    for (text) |c| {
+        if (c == char) continue;
+        out[n] = c;
+        n += 1;
     }
+    return out[0..n];
 }
 
 pub fn cut(self: *TextEntryWidget) void {
@@ -1217,6 +1315,7 @@ pub fn cut(self: *TextEntryWidget) void {
         dvui.clipboardTextSet(self.text[sel.start..sel.end]);
 
         // delete selection
+        self.historyChange(sel.start, sel.end, "", .caret(sel.start), .other);
         self.textChangedRemoved(sel.start, sel.end);
         @memmove(self.text[sel.start..][0 .. self.len - sel.end], self.text[sel.end..self.len]);
         self.setLen(self.len - (sel.end - sel.start));
@@ -1236,9 +1335,103 @@ pub fn copy(self: *TextEntryWidget) void {
     }
 }
 
+/// Undo the last step of the history, bringing back its text and selection.
+pub fn undo(self: *TextEntryWidget) void {
+    const h = self.history orelse return;
+    if (h.undo()) |edit| self.applyEdit(edit);
+}
+
+/// Redo the last step undone.
+pub fn redo(self: *TextEntryWidget) void {
+    const h = self.history orelse return;
+    if (h.redo()) |edit| self.applyEdit(edit);
+}
+
+/// Whether there is a step to undo, as for a menu's Undo.
+pub fn canUndo(self: *const TextEntryWidget) bool {
+    const h = self.history orelse return false;
+    return h.canUndo();
+}
+
+/// Whether there is a step to redo, as for a menu's Redo.
+pub fn canRedo(self: *const TextEntryWidget) bool {
+    const h = self.history orelse return false;
+    return h.canRedo();
+}
+
+fn applyEdit(self: *TextEntryWidget, edit: TextEditHistory.Edit) void {
+    const sel = self.textLayout.selection;
+    sel.start = edit.start;
+    sel.cursor = edit.end;
+    sel.end = edit.end;
+    self.history_paused = true;
+    self.textInsert(edit.inserted, false, .other);
+    self.history_paused = false;
+    sel.start = edit.selection.start;
+    sel.cursor = edit.selection.cursor;
+    sel.end = edit.selection.end;
+    sel.affinity = .after;
+}
+
+fn historySelection(sel: TextLayoutWidget.Selection) TextEditHistory.Selection {
+    return .{ .start = sel.start, .cursor = sel.cursor, .end = sel.end };
+}
+
+/// Tell the history that `text[start..end]` is about to be replaced by
+/// `inserted`, leaving the selection `sel_after`.
+fn historyChange(
+    self: *TextEntryWidget,
+    start: usize,
+    end: usize,
+    inserted: []const u8,
+    sel_after: TextEditHistory.Selection,
+    kind: TextEditHistory.Kind,
+) void {
+    const h = self.history orelse return;
+    if (self.history_paused) return;
+    const before = self.history_sel_before orelse historySelection(self.textLayout.selectionGet(self.len).*);
+    h.change(self.text[0..self.len], start, end, inserted, before, sel_after, kind, dvui.frameTimeNS());
+}
+
+/// A copy of the text, for `historyFiltered`, where there is a history.
+fn historyCopy(self: *TextEntryWidget) ?[]const u8 {
+    if (self.history == null or self.history_paused) return null;
+    return dvui.currentWindow().arena().dupe(u8, self.text[0..self.len]) catch null;
+}
+
+/// Tell the history what a filter removed from `old`, as a part of the
+/// change before it, as a character typed and filtered out leaves nothing.
+fn historyFiltered(self: *TextEntryWidget, old: ?[]const u8) void {
+    const o = old orelse return;
+    const h = self.history orelse return;
+    const new = self.text[0..self.len];
+    const prefix = std.mem.findDiff(u8, o, new) orelse return;
+    var suffix: usize = 0;
+    while (suffix < @min(o.len, new.len) - prefix and o[o.len - 1 - suffix] == new[new.len - 1 - suffix]) suffix += 1;
+    const sel = historySelection(self.textLayout.selectionGet(self.len).*);
+    h.change(o, prefix, o.len - suffix, new[prefix .. new.len - suffix], sel, sel, .join, dvui.frameTimeNS());
+}
+
+fn internalHistory(id: dvui.Id, options: TextEditHistory.Options) ?*TextEditHistory {
+    if (dvui.dataGetPtr(null, id, "_history", TextEditHistory)) |h| {
+        h.options = options;
+        return h;
+    }
+    dvui.dataSet(null, id, "_history", TextEditHistory.init(dvui.currentWindow().gpa, options));
+    dvui.dataSetDeinitFunction(null, id, "_history", &historyDeinit);
+    return dvui.dataGetPtr(null, id, "_history", TextEditHistory);
+}
+
+fn historyDeinit(ptr: *anyopaque) void {
+    const h: *TextEditHistory = @ptrCast(@alignCast(ptr));
+    h.deinit();
+}
+
 pub fn deinit(self: *TextEntryWidget) void {
     defer if (dvui.widgetIsAllocated(self)) dvui.widgetFree(self);
     defer self.* = undefined;
+
+    if (self.history) |h| h.seen(self.text[0..self.len]);
 
     // set clip back to what textLayout had, because it might need it to set
     // the mouse cursor
@@ -1633,4 +1826,209 @@ test "text delete to line start and end multiline" {
     try dvui.testing.pressKey(.delete, ctrl_shift);
     try dvui.testing.settle(Local.frame);
     try std.testing.expectEqualStrings("abc\n\nghi", Local.text);
+}
+
+test "undo and redo typing, a paste over a selection, a cut and a text set" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    const Local = struct {
+        var text: []const u8 = "";
+        var sel: TextLayoutWidget.Selection = .{};
+        var can_undo = false;
+        var set: ?[]const u8 = null;
+        var replace: ?[]const u8 = null;
+        var pasting = false;
+
+        fn frame() !dvui.App.Result {
+            var entry: TextEntryWidget = undefined;
+            entry.init(@src(), .{}, .{ .tag = "entry" });
+            defer entry.deinit();
+            if (pasting) entry.paste_pending.* = true;
+            pasting = false;
+            if (set) |s| entry.textSet(s, false);
+            if (replace) |s| entry.textReplace(s, false);
+            set = null;
+            replace = null;
+            entry.processEvents();
+            entry.draw();
+            text = entry.textGet();
+            sel = entry.textLayout.selection.*;
+            can_undo = entry.canUndo();
+            return .ok;
+        }
+        fn press(code: dvui.enums.Key, mod: dvui.enums.Mod) !void {
+            try dvui.testing.pressKey(code, mod);
+            try dvui.testing.settle(frame);
+        }
+        fn typeChars(s: []const u8) !void {
+            for (s) |c| {
+                try dvui.testing.writeText(&.{c});
+                try dvui.testing.settle(frame);
+            }
+        }
+    };
+
+    try dvui.testing.settle(Local.frame);
+    try Local.press(.tab, .none);
+    try dvui.testing.expectFocused("entry");
+
+    // a word typed is a step, the space after it with it
+    try Local.typeChars("hello world");
+    try Local.press(.z, .lcontrol);
+    try std.testing.expectEqualStrings("hello ", Local.text);
+    try Local.press(.z, .lcontrol);
+    try std.testing.expectEqualStrings("", Local.text);
+    try std.testing.expect(!Local.can_undo);
+    try Local.press(.y, .lcontrol);
+    try Local.press(.y, .lcontrol);
+    try std.testing.expectEqualStrings("hello world", Local.text);
+    try std.testing.expectEqual(11, Local.sel.cursor);
+
+    // a paste over the whole text, undone, brings the selection back; the
+    // pasted text arrives as `paste` leaves it, without the system's clipboard
+    try Local.press(.a, .lcontrol);
+    Local.pasting = true;
+    try dvui.testing.writeText("X");
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("X", Local.text);
+    try Local.typeChars("Y");
+    try Local.press(.z, .lcontrol);
+    try std.testing.expectEqualStrings("X", Local.text);
+    try Local.press(.z, .lcontrol);
+    try std.testing.expectEqualStrings("hello world", Local.text);
+    try std.testing.expectEqual(0, Local.sel.start);
+    try std.testing.expectEqual(11, Local.sel.end);
+
+    // a new change drops what could be redone
+    try Local.press(.end, .none);
+    try Local.typeChars("!");
+    try Local.press(.y, .lcontrol);
+    try std.testing.expectEqualStrings("hello world!", Local.text);
+
+    // a cut, a deletion of a selection and a run of backspaces are a step
+    // each; a cut sets the clipboard, which only the testing backend fakes
+    if (dvui.backend.kind == .testing) {
+        try Local.press(.a, .lcontrol);
+        try Local.press(.x, .lcontrol);
+        try std.testing.expectEqualStrings("", Local.text);
+        try Local.press(.z, .lcontrol);
+        try std.testing.expectEqualStrings("hello world!", Local.text);
+    }
+    try Local.press(.a, .lcontrol);
+    try Local.press(.delete, .none);
+    try std.testing.expectEqualStrings("", Local.text);
+    try Local.press(.z, .lcontrol);
+    try std.testing.expectEqualStrings("hello world!", Local.text);
+    try Local.press(.end, .none);
+    for (0..3) |_| try Local.press(.backspace, .none);
+    try std.testing.expectEqualStrings("hello wor", Local.text);
+    try Local.press(.z, .lcontrol);
+    try std.testing.expectEqualStrings("hello world!", Local.text);
+
+    // a text replaced by the program is a step, a text set starts anew
+    Local.replace = "replaced";
+    try dvui.testing.settle(Local.frame);
+    try Local.press(.z, .lcontrol);
+    try std.testing.expectEqualStrings("hello world!", Local.text);
+    Local.set = "fresh";
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expect(!Local.can_undo);
+    try Local.press(.z, .lcontrol);
+    try std.testing.expectEqualStrings("fresh", Local.text);
+}
+
+test "a history the program keeps, a buffer it changes, and no history" {
+    var t = try dvui.testing.init(.{ .window_init_opts = .{ .keybinds = .linux } });
+    defer t.deinit();
+
+    var ctrl_shift: dvui.enums.Mod = .lcontrol;
+    ctrl_shift.combine(.lshift);
+
+    const Local = struct {
+        var buffer: [64]u8 = @splat(0);
+        var history: TextEditHistory = undefined;
+        var keep: InitOptions.Undo = .{ .history = &history };
+        var text: []const u8 = "";
+        var undo_unhandled = false;
+
+        fn frame() !dvui.App.Result {
+            var entry: TextEntryWidget = undefined;
+            entry.init(@src(), .{ .text = .{ .buffer = &buffer }, .undo = keep }, .{ .tag = "entry" });
+            entry.processEvents();
+            entry.draw();
+            text = entry.textGet();
+            entry.deinit();
+            for (dvui.events()) |*e| {
+                if (e.evt == .key and e.evt.key.code == .z and !e.handled) undo_unhandled = true;
+            }
+            return .ok;
+        }
+        fn press(code: dvui.enums.Key, mod: dvui.enums.Mod) !void {
+            try dvui.testing.pressKey(code, mod);
+            try dvui.testing.settle(frame);
+        }
+    };
+    Local.history = .init(std.testing.allocator, .{});
+    defer Local.history.deinit();
+
+    try dvui.testing.settle(Local.frame);
+    try Local.press(.tab, .none);
+    try dvui.testing.writeText("abc");
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("abc", Local.text);
+    try std.testing.expect(Local.history.canUndo());
+
+    // Linux redoes by Shift+Ctrl+Z
+    try Local.press(.z, .lcontrol);
+    try std.testing.expectEqualStrings("", Local.text);
+    try Local.press(.z, ctrl_shift);
+    try std.testing.expectEqualStrings("abc", Local.text);
+
+    // the program changes its buffer: the history no longer fits and is dropped
+    Local.buffer[1] = 'X';
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expect(!Local.history.canUndo());
+    try Local.press(.z, .lcontrol);
+    try std.testing.expectEqualStrings("aXc", Local.text);
+    try std.testing.expect(!Local.undo_unhandled);
+
+    // without a history, the keys are left to what holds the entry
+    Local.keep = .none;
+    try Local.press(.z, .lcontrol);
+    try std.testing.expect(Local.undo_unhandled);
+}
+
+test "a character typed and filtered out leaves nothing to undo" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    const Local = struct {
+        var text: []const u8 = "";
+        fn frame() !dvui.App.Result {
+            var entry: TextEntryWidget = undefined;
+            entry.init(@src(), .{}, .{ .tag = "entry" });
+            defer entry.deinit();
+            entry.processEvents();
+            entry.filterIn("0123456789");
+            entry.draw();
+            text = entry.textGet();
+            return .ok;
+        }
+    };
+
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.tab, .none);
+    try dvui.testing.settle(Local.frame);
+    for ("12a3") |c| {
+        try dvui.testing.writeText(&.{c});
+        try dvui.testing.settle(Local.frame);
+    }
+    try std.testing.expectEqualStrings("123", Local.text);
+    try dvui.testing.pressKey(.z, .lcontrol);
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("", Local.text);
+    try dvui.testing.pressKey(.y, .lcontrol);
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("123", Local.text);
 }

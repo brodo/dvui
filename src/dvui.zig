@@ -61,6 +61,7 @@ pub const RectScale = @import("RectScale.zig");
 pub const Corner = @import("Corner.zig").Corner;
 pub const CornerRect = @import("Corner.zig").CornerRect;
 pub const ScrollInfo = @import("ScrollInfo.zig");
+pub const TextEditHistory = @import("TextEditHistory.zig");
 pub const Size = @import("Size.zig").Size;
 pub const Theme = @import("Theme.zig");
 pub const Triangles = @import("Triangles.zig");

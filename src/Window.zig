@@ -231,14 +231,17 @@ pub const InitOptions = struct {
     /// Does nothing if the `theme` option is populated
     color_scheme: ?dvui.enums.ColorScheme = null,
 
-    /// What flavor (Mac vs Windows) of keybinds to use.
-    /// `null` means use mac if the target isDarwin(), otherwise windows
+    /// What flavor (Mac, Windows or Linux) of keybinds to use.
+    /// `null` means use mac if the target isDarwin(), linux if it is Linux
+    /// or a BSD, otherwise windows
     /// `none` adds no keybinds
     /// `windows` adds typical Windows keybinds using control
+    /// `linux` adds the Windows keybinds, but redo by Shift+Ctrl+Z, as GNOME
     /// `mac` adds typical Mac keybinds using command
     keybinds: ?enum {
         none,
         windows,
+        linux,
         mac,
     } = null,
 
@@ -307,12 +310,14 @@ pub fn init(
     const kb = init_opts.keybinds orelse blk: {
         if (builtin.os.tag.isDarwin()) {
             break :blk .mac;
+        } else if (builtin.os.tag == .linux or builtin.os.tag.isBSD()) {
+            break :blk .linux;
         } else {
             break :blk .windows;
         }
     };
 
-    if (kb == .windows or kb == .mac) {
+    if (kb != .none) {
         try self.keybinds.putNoClobber(self.gpa, "activate", .{ .key = .enter, .also = "activate_1" });
         try self.keybinds.putNoClobber(self.gpa, "activate_1", .{ .key = .space });
 
@@ -332,8 +337,13 @@ pub fn init(
 
     switch (kb) {
         .none => {},
-        .windows => {
+        .windows, .linux => {
             // zig fmt: off
+                try self.keybinds.putNoClobber(self.gpa, "undo",       .{ .key = .z, .control = true, .shift = false });
+                try self.keybinds.putNoClobber(self.gpa, "redo",       if (kb == .linux)
+                    .{ .key = .z, .control = true, .shift = true }
+                else
+                    .{ .key = .y, .control = true, .shift = false });
                 try self.keybinds.putNoClobber(self.gpa, "cut",        .{ .key = .x, .control = true });
                 try self.keybinds.putNoClobber(self.gpa, "copy",       .{ .key = .c, .control = true, .also = "copy_1" });
                 try self.keybinds.putNoClobber(self.gpa, "copy_1",       .{ .key = .insert, .control = true, .shift = false, .alt = false, .command = false });
@@ -381,6 +391,8 @@ pub fn init(
         },
         .mac => {
             // zig fmt: off
+                try self.keybinds.putNoClobber(self.gpa, "undo",       .{ .key = .z, .command = true, .shift = false });
+                try self.keybinds.putNoClobber(self.gpa, "redo",       .{ .key = .z, .command = true, .shift = true });
                 try self.keybinds.putNoClobber(self.gpa, "cut",        .{ .key = .x, .command = true });
                 try self.keybinds.putNoClobber(self.gpa, "copy",       .{ .key = .c, .command = true });
                 try self.keybinds.putNoClobber(self.gpa, "paste",      .{ .key = .v, .command = true });
