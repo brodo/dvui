@@ -1861,14 +1861,20 @@ pub fn end(self: *Self, opts: endOptions) !?u32 {
 
     const focused_sw = self.subwindows.focused();
     if (focused_sw != null and !focused_sw.?.used) {
-        // our focused subwindow didn't show this frame, focus the highest one that did
-        var i = self.subwindows.stack.items.len;
-        while (i > 0) : (i -= 1) {
-            const sw = self.subwindows.stack.items[i - 1];
-            if (sw.used and sw.stay_above_parent_window == null) {
-                //std.debug.print("focused subwindow lost, focusing {d}\n", .{i - 1});
-                self.focusSubwindow(sw.id, null);
-                break;
+        // our focused subwindow didn't show this frame, focus the one it took
+        // the focus from if that showed, else the highest one that did
+        const back = if (focused_sw.?.focus_return) |id| self.subwindows.get(id) else null;
+        if (back != null and back.?.used) {
+            self.focusSubwindow(back.?.id, null);
+        } else {
+            var i = self.subwindows.stack.items.len;
+            while (i > 0) : (i -= 1) {
+                const sw = self.subwindows.stack.items[i - 1];
+                if (sw.used and sw.stay_above_parent_window == null) {
+                    //std.debug.print("focused subwindow lost, focusing {d}\n", .{i - 1});
+                    self.focusSubwindow(sw.id, null);
+                    break;
+                }
             }
         }
 
