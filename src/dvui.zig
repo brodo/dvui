@@ -707,6 +707,108 @@ pub fn focusWidget(id: ?Id, subwindow_id: ?Id, event_num: ?u16) void {
     currentWindow().focusWidget(id, subwindow_id, event_num);
 }
 
+/// Whether the ring of the focus is drawn now, by `Window.focus_ring`: always
+/// where it is `.always`, and where it is `.keyboard` while the focus came
+/// from the keyboard.  `WidgetData.focusBorder` draws by it; a widget that
+/// draws a ring of its own asks it too.
+///
+/// Only valid between `Window.begin`and `Window.end`.
+pub fn focusVisible() bool {
+    const cw = currentWindow();
+    return switch (cw.focus_ring) {
+        .always => true,
+        .keyboard => cw.focus_by_keyboard,
+    };
+}
+
+/// Shows the ring of the focus as after a move by the keyboard, or hides it as
+/// after a click, until the focus next moves or a pointer is pressed.  For a
+/// program that moves the focus on a key of its own, after the frame of the
+/// key, where `focusWidget` is given no event.
+///
+/// Only valid between `Window.begin`and `Window.end`.
+pub fn focusVisibleSet(visible: bool) void {
+    currentWindow().focus_by_keyboard = visible;
+}
+
+test "the ring of the focus is drawn after a key, not after a click, where focus_ring is .keyboard" {
+    var t = try dvui.testing.init(.{ .window_init_opts = .{ .focus_ring = .keyboard } });
+    defer t.deinit();
+
+    const Temp = struct {
+        fn frame() !dvui.App.Result {
+            _ = dvui.button(@src(), "first", .{}, .{ .tag = "first" });
+            _ = dvui.button(@src(), "second", .{}, .{ .tag = "second" });
+            var te = dvui.textEntry(@src(), .{}, .{ .tag = "field" });
+            te.deinit();
+            return .ok;
+        }
+        /// The triangles of the last frame, with the mouse away from every widget.
+        fn triangles() !u32 {
+            const r = windowRectPixels();
+            _ = try currentWindow().addEventMouseMotion(.{ .pt = .{ .x = r.w - 10, .y = r.h - 10 } });
+            try dvui.testing.settle(frame);
+            return currentWindow().renderStats().triangles;
+        }
+        fn clickOn(tag_name: []const u8) !void {
+            try dvui.testing.moveTo(tag_name);
+            try dvui.testing.click(.left);
+            try dvui.testing.settle(frame);
+        }
+    };
+
+    try dvui.testing.settle(Temp.frame);
+    const none = try Temp.triangles();
+
+    // a click gives the focus and no ring
+    try Temp.clickOn("first");
+    try dvui.testing.expectFocused("first");
+    try std.testing.expect(!focusVisible());
+    try std.testing.expectEqual(none, try Temp.triangles());
+
+    // Tab moves it and shows the ring
+    try dvui.testing.pressKey(.tab, .none);
+    try dvui.testing.settle(Temp.frame);
+    try dvui.testing.expectFocused("second");
+    try std.testing.expect(focusVisible());
+    const ring = try Temp.triangles();
+    try std.testing.expect(ring > none);
+
+    // a modifier alone is no key that moves the focus
+    try Temp.clickOn("first");
+    _ = try currentWindow().addEventKey(.{ .code = .left_shift, .mod = .lshift, .action = .down });
+    focusWidget((try dvui.testing.tagGet("second")).id, null, null);
+    try dvui.testing.settle(Temp.frame);
+    try std.testing.expect(!focusVisible());
+
+    // a move by the program after a key shows it, and the program can hide and show it
+    try dvui.testing.pressKey(.a, .none);
+    focusWidget((try dvui.testing.tagGet("first")).id, null, null);
+    try std.testing.expect(focusVisible());
+    focusVisibleSet(false);
+    try std.testing.expectEqual(none, try Temp.triangles());
+    focusVisibleSet(true);
+    try std.testing.expectEqual(ring, try Temp.triangles());
+
+    // a press of the pointer hides it
+    try dvui.testing.click(.left);
+    try std.testing.expect(!focusVisible());
+    try dvui.testing.settle(Temp.frame);
+
+    // a text entry shows its ring however it got the focus
+    try Temp.clickOn("field");
+    try dvui.testing.expectFocused("field");
+    try std.testing.expect(!focusVisible());
+    const field = try Temp.triangles();
+    t.window.focus_ring = .always;
+    try std.testing.expectEqual(field, try Temp.triangles());
+
+    // .always draws the ring after a click
+    try Temp.clickOn("first");
+    try std.testing.expect(focusVisible());
+    try std.testing.expectEqual(ring, try Temp.triangles());
+}
+
 /// Id of the focused widget (if any) in the focused subwindow.
 ///
 /// Only valid between `Window.begin`and `Window.end`.

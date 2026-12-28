@@ -534,7 +534,7 @@ pub fn drawAfterText(self: *TextEntryWidget) void {
     dvui.clipSet(self.prevClip);
 
     if (focused) {
-        self.data().focusBorder();
+        self.data().focusBorderAlways();
     }
 }
 

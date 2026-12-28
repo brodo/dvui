@@ -11,6 +11,18 @@ pub const DialogButtonOrder = enum {
     ok_cancel,
 };
 
+/// When the ring of the focus is drawn, by `Window.focus_ring`.
+pub const FocusRing = enum {
+    /// On what has the focus, however it got it.
+    always,
+    /// On what has the focus while the focus came from the keyboard, as the
+    /// platforms' "focus-visible": after Tab, an arrow or another key, and not
+    /// after a click, a touch or a move the program made after one.  A text
+    /// entry shows its ring whenever it has the focus, as the platforms show
+    /// the focus of a field however it got it.
+    keyboard,
+};
+
 /// Set by backend through `Window.addEventMouseWheel`.  Usually a best-effort
 /// guess from scroll deltas (smooth trackpad-style vs discrete wheel ticks).
 /// See `dvui.mouseType`.

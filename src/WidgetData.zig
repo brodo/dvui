@@ -280,7 +280,14 @@ pub fn borderAndBackground(self: *const WidgetData, opts: struct {
     }
 }
 
+/// Draws the ring of the focus where `dvui.focusVisible` says it is drawn.
 pub fn focusBorder(self: *const WidgetData) void {
+    if (dvui.focusVisible()) self.focusBorderAlways();
+}
+
+/// Draws the ring of the focus whatever `Window.focus_ring` says, as a text
+/// entry does.
+pub fn focusBorderAlways(self: *const WidgetData) void {
     if (self.visible()) {
         const rs = self.borderRectScale();
         const thick = 2 * rs.s;
