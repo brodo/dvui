@@ -3188,7 +3188,13 @@ pub const DialogOptions = struct {
     message: []const u8,
     ok_label: []const u8 = "Ok",
     cancel_label: ?[]const u8 = null,
+    /// The button that has the focus first, and that Enter presses wherever
+    /// the focus is in the dialog, where no widget handles it (see
+    /// `FloatingWindowWidget.keyUnhandled`). If null, Enter presses nothing.
     default: ?enums.DialogResponse = .ok,
+    /// Whether Escape closes the dialog, wherever the focus is in it, as its
+    /// title bar's close does: with `.cancel`.
+    escape_cancels: bool = true,
     max_size: ?Options.MaxSize = null,
     displayFn: Dialog.DisplayFn = dialogDisplay,
     callafterFn: ?DialogCallAfterFn = null,
@@ -3207,6 +3213,7 @@ pub fn dialog(src: std.builtin.SourceLocation, user_struct: anytype, opts: Dialo
     const id_mutex = dialogAdd(opts.window, src, opts.id_extra, opts.displayFn);
     const id = id_mutex.id;
     dataSet(opts.window, id, "_modal", opts.modal);
+    dataSet(opts.window, id, "_escape_cancels", opts.escape_cancels);
     dataSetSlice(opts.window, id, "_title", opts.title);
     dataSetSlice(opts.window, id, "_message", opts.message);
     dataSetSlice(opts.window, id, "_ok_label", opts.ok_label);
@@ -3271,6 +3278,7 @@ pub fn dialogDisplay(id: Id) !void {
 
     const cancel_label = dvui.dataGetSlice(null, id, "_cancel_label", []u8);
     const default = dvui.dataGet(null, id, "_default", enums.DialogResponse);
+    const escape_cancels = dvui.dataGet(null, id, "_escape_cancels", bool) orelse true;
 
     const callafter = dvui.dataGet(null, id, "_callafter", DialogCallAfterFn);
 
@@ -3288,12 +3296,7 @@ pub fn dialogDisplay(id: Id) !void {
     var header_openflag = true;
     win.dragAreaSet(dvui.windowHeader(.{ .title = title, .open_flag = &header_openflag }));
     if (!header_openflag) {
-        dvui.dialogRemove(id);
-        if (callafter) |ca| {
-            ca(id, .cancel) catch |err| {
-                log.debug("Dialog callafter for {x} returned {any}", .{ id, err });
-            };
-        }
+        dialogClose(id, callafter, .cancel);
         return;
     }
 
@@ -3309,12 +3312,7 @@ pub fn dialogDisplay(id: Id) !void {
                 .ok_cancel => .{ 1.0, 3 },
             };
             if (dvui.button(@src(), cl, .{}, .{ .tab_index = tindex, .data_out = &cancel_data, .gravity_x = gravx })) {
-                dvui.dialogRemove(id);
-                if (callafter) |ca| {
-                    ca(id, .cancel) catch |err| {
-                        log.debug("Dialog callafter for {x} returned {any}", .{ id, err });
-                    };
-                }
+                dialogClose(id, callafter, .cancel);
                 return;
             }
             if (default != null and dvui.firstFrame(hbox.data().id) and default.? == .cancel) {
@@ -3324,12 +3322,7 @@ pub fn dialogDisplay(id: Id) !void {
 
         var ok_data: WidgetData = undefined;
         if (dvui.button(@src(), ok_label, .{}, .{ .tab_index = 2, .data_out = &ok_data })) {
-            dvui.dialogRemove(id);
-            if (callafter) |ca| {
-                ca(id, .ok) catch |err| {
-                    log.debug("Dialog callafter for {x} returned {any}", .{ id, err });
-                };
-            }
+            dialogClose(id, callafter, .ok);
             return;
         }
         if (default != null and dvui.firstFrame(hbox.data().id) and default.? == .ok) {
@@ -3343,6 +3336,196 @@ pub fn dialogDisplay(id: Id) !void {
     tl.addText(message, .{});
     tl.deinit();
     scroll.deinit();
+
+    if (escape_cancels and win.keyUnhandled(.escape)) {
+        dialogClose(id, callafter, .cancel);
+    } else if (default) |d| {
+        if (win.keyUnhandled(.enter)) dialogClose(id, callafter, d);
+    }
+}
+
+/// Remove the dialog `id` and call its `callafter` with `response`.
+///
+/// Only called from gui thread.
+pub fn dialogClose(id: Id, callafter: ?DialogCallAfterFn, response: enums.DialogResponse) void {
+    dvui.dialogRemove(id);
+    if (callafter) |ca| {
+        ca(id, response) catch |err| {
+            log.debug("Dialog callafter for {x} returned {any}", .{ id, err });
+        };
+    }
+}
+
+test "a dialog closes on Escape and on Enter and gives the focus back" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    const Temp = struct {
+        var open = false;
+        var responses: [4]?enums.DialogResponse = @splat(null);
+        var count: usize = 0;
+        var followup = false;
+        fn callafter(_: Id, response: enums.DialogResponse) !void {
+            responses[count] = response;
+            count += 1;
+            // a dialog opened as one closes gives the focus back where the first took it
+            if (followup) {
+                followup = false;
+                dvui.dialog(@src(), .{}, .{ .message = "followup", .callafterFn = callafter });
+            }
+        }
+        fn frame() !dvui.App.Result {
+            var te = dvui.textEntry(@src(), .{}, .{ .tag = "field" });
+            te.deinit();
+            // a window that doesn't take the focus back, above the one that had it
+            var palette = dvui.floatingWindow(@src(), .{}, .{ .rect = .{ .x = 300, .y = 200, .w = 100, .h = 100 } });
+            dvui.labelNoFmt(@src(), "palette", .{}, .{});
+            palette.deinit();
+            if (open) {
+                open = false;
+                dvui.dialog(@src(), .{}, .{ .message = "message", .cancel_label = "Cancel", .callafterFn = callafter });
+            }
+            return .ok;
+        }
+        fn ask(key: enums.Key, focus_nothing: bool) !void {
+            open = true;
+            try dvui.testing.settle(frame);
+            try dvui.testing.expectNotFocused("field");
+            // as a click on the message leaves it, where no button takes Enter
+            if (focus_nothing) dvui.focusWidget(null, dvui.focusedSubwindowId(), null);
+            try dvui.testing.pressKey(key, .none);
+            try dvui.testing.settle(frame);
+        }
+    };
+
+    try dvui.testing.settle(Temp.frame);
+    try dvui.testing.moveTo("field");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(Temp.frame);
+    try dvui.testing.expectFocused("field");
+
+    try Temp.ask(.escape, false);
+    try std.testing.expectEqual(enums.DialogResponse.cancel, Temp.responses[0]);
+    try dvui.testing.expectFocused("field");
+
+    try Temp.ask(.enter, true);
+    try std.testing.expectEqual(enums.DialogResponse.ok, Temp.responses[1]);
+    try dvui.testing.expectFocused("field");
+
+    Temp.followup = true;
+    try Temp.ask(.escape, false);
+    try dvui.testing.expectNotFocused("field");
+    try dvui.testing.pressKey(.escape, .none);
+    try dvui.testing.settle(Temp.frame);
+    try std.testing.expectEqual(4, Temp.count);
+    try dvui.testing.expectFocused("field");
+}
+
+test "Enter in a dialog presses its default from a line of text, not from a text of several lines" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    const Temp = struct {
+        var closed_by: ?enums.Key = null;
+        fn frame() !dvui.App.Result {
+            if (closed_by != null) return .ok;
+            var win = dvui.floatingWindow(@src(), .{ .modal = true }, .{});
+            defer win.deinit();
+            var line = dvui.textEntry(@src(), .{ .pass_enter = true }, .{ .tag = "line" });
+            line.deinit();
+            var lines = dvui.textEntry(@src(), .{ .multiline = true }, .{ .tag = "lines" });
+            lines.deinit();
+            for ([_]enums.Key{ .escape, .enter }) |key| {
+                if (win.keyUnhandled(key)) closed_by = key;
+            }
+            return .ok;
+        }
+        fn press(name: []const u8, key: enums.Key) !void {
+            try dvui.testing.moveTo(name);
+            try dvui.testing.click(.left);
+            try dvui.testing.settle(frame);
+            try dvui.testing.expectFocused(name);
+            try dvui.testing.pressKey(key, .none);
+            try dvui.testing.settle(frame);
+        }
+    };
+
+    try dvui.testing.settle(Temp.frame);
+    try Temp.press("lines", .enter);
+    try std.testing.expectEqual(null, Temp.closed_by);
+    try Temp.press("line", .enter);
+    try std.testing.expectEqual(enums.Key.enter, Temp.closed_by);
+
+    Temp.closed_by = null;
+    try dvui.testing.settle(Temp.frame);
+    try Temp.press("lines", .escape);
+    try std.testing.expectEqual(enums.Key.escape, Temp.closed_by);
+}
+
+test "a modal dialog leaves the other OS windows usable" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    var backend2 = switch (dvui.backend.kind) {
+        .sdl2, .sdl3 => try dvui.backend.initWindow(.{
+            .io = std.testing.io,
+            .size = .{ .w = 300, .h = 200 },
+            .vsync = false,
+            .title = "",
+            .app = "",
+            .org = "",
+            .hidden = true,
+            .persist_window_geometry = false,
+        }),
+        .testing => dvui.backend.init(.{
+            .allocator = std.testing.allocator,
+            .size = .{ .w = 300, .h = 200 },
+            .size_pixels = .{ .w = 600, .h = 400 },
+        }),
+        else => return error.SkipZigTest,
+    };
+    // the first window's backend quits SDL
+    if (@hasField(dvui.backend, "sdl_quit")) backend2.sdl_quit = false;
+    defer backend2.deinit();
+    const second_opts: dvui.Window.InitOptions = .{ .color_scheme = .light, .keybinds = .windows };
+    var second = try dvui.Window.init(@src(), std.testing.allocator, backend2.backend(), second_opts);
+    defer second.deinit();
+    second.is_primary = false;
+
+    const Temp = struct {
+        var win2: *dvui.Window = undefined;
+        var clicks: [2]u32 = @splat(0);
+        var click_two = false;
+        var open = true;
+        fn frame() !dvui.App.Result {
+            if (dvui.button(@src(), "one", .{}, .{ .tag = "one" })) clicks[0] += 1;
+            if (open) {
+                open = false;
+                dvui.dialog(@src(), .{}, .{ .message = "message" });
+            }
+            // the second OS window, as `osWindow` runs one within the frame of the first
+            try win2.begin(dvui.currentWindow().frame_time_ns);
+            if (click_two) {
+                click_two = false;
+                try dvui.testing.moveTo("two");
+                try dvui.testing.click(.left);
+            }
+            if (dvui.button(@src(), "two", .{}, .{ .tag = "two" })) clicks[1] += 1;
+            _ = try win2.end(.{});
+            return .ok;
+        }
+    };
+    Temp.win2 = &second;
+
+    try dvui.testing.settle(Temp.frame);
+    try dvui.testing.moveTo("one");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(Temp.frame);
+    try std.testing.expectEqual(0, Temp.clicks[0]);
+
+    Temp.click_two = true;
+    try dvui.testing.settle(Temp.frame);
+    try std.testing.expectEqual(1, Temp.clicks[1]);
 }
 
 /// Add a toast.  Use `toast` for a simple message.

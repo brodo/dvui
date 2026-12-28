@@ -87,6 +87,11 @@ pub const InitOptions = struct {
     // must be a single utf8 character
     password_char: ?[]const u8 = null,
     multiline: bool = false,
+
+    /// If true and not `multiline`, a press of Enter sets `enter_pressed` and
+    /// is left unhandled, so that what holds the entry acts on it too, as a
+    /// dialog presses its default button (see `FloatingWindowWidget.keyUnhandled`).
+    pass_enter: bool = false,
 };
 
 wd: WidgetData,
@@ -1104,7 +1109,8 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                 },
                 .enter => {
                     if (ke.action == .down or ke.action == .repeat) {
-                        e.handle(@src(), self.data());
+                        const passes = !self.init_opts.multiline and self.init_opts.pass_enter and ke.action == .down;
+                        if (!passes) e.handle(@src(), self.data());
                         if (self.init_opts.multiline) {
                             self.textTyped("\n", false);
                         } else if (ke.action == .down) {
@@ -1161,6 +1167,7 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
 
             switch (e.evt.key.code) {
                 .escape => {}, // used to exit a popup
+                .enter => if (self.init_opts.multiline or !self.init_opts.pass_enter) e.handle(@src(), self.data()),
                 .page_up, .page_down => {}, // handled by scroll container
                 else => {
                     // Mark all remaining key events as handled. This allows

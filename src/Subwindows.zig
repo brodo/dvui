@@ -28,6 +28,10 @@ pub const Subwindow = struct {
     stay_above_parent_window: ?Id = null,
     mouse_events: bool = true,
     focus_group: ?*dvui.FocusGroupWidget = null,
+    /// The subwindow that gets the focus back when this one has it and goes
+    /// away, if that one still shows: the one that had it when this opened,
+    /// or, once that one went away, the one it would have given it back to.
+    focus_return: ?Id = null,
 };
 
 pub fn add(self: *Subwindows, gpa: std.mem.Allocator, id: Id, rect: Rect, rect_pixels: Rect.Physical, modal: bool, stay_above_parent_window: ?Id, mouse_events: bool) !void {
@@ -154,7 +158,11 @@ pub fn reset(self: *Subwindows) void {
         if (sw.used) {
             sw.used = false;
         } else {
-            _ = self.stack.orderedRemove(i - 1);
+            const gone = self.stack.orderedRemove(i - 1);
+            // the focus goes back past this one, to where it went back to
+            for (self.stack.items) |*other| {
+                if (other.focus_return == gone.id) other.focus_return = gone.focus_return;
+            }
         }
     }
 }

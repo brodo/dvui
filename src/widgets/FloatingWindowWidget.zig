@@ -272,7 +272,10 @@ pub fn init(self: *FloatingWindowWidget, src: std.builtin.SourceLocation, init_o
 
     self.data().register();
 
+    // the subwindow that gets the focus back when this one goes away
+    var focus_return: ?dvui.Id = null;
     if (dvui.firstFrame(self.data().id)) {
+        focus_return = dvui.focusedSubwindowId();
         dvui.focusSubwindow(self.data().id, null);
 
         // write back before we hide ourselves for the first frame
@@ -305,6 +308,9 @@ pub fn init(self: *FloatingWindowWidget, src: std.builtin.SourceLocation, init_o
         self.render_ftb.initReset();
         self.prev_windowInfo = dvui.subwindowCurrentSet(self.data().id, .cast(self.data().rect));
         dvui.subwindowAdd(self.data().id, self.data().rect, rs.r, self.init_options.modal, if (self.init_options.stay_above_parent_window) self.prev_windowInfo.id else null, true);
+        if (focus_return) |id| {
+            if (dvui.currentWindow().subwindows.get(self.data().id)) |sw| sw.focus_return = id;
+        }
         dvui.captureMouseMaintain(.{ .id = self.data().id, .rect = rs.r, .subwindow_id = self.data().id });
         self.prevClip = dvui.clipGet();
         dvui.clipSet(dvui.windowRectPixels()); // break out of whatever clipping we were in
@@ -527,6 +533,28 @@ pub fn processEventsBefore(self: *FloatingWindowWidget) void {
 /// Usually set by return from `windowHeader`.
 pub fn dragAreaSet(self: *FloatingWindowWidget, rect: Rect.Physical) void {
     self.drag_area = rect;
+}
+
+/// Whether a press of `code`, with no modifier, reached this window this frame
+/// from wherever the focus is in it, and no widget handled it, as Escape from a
+/// text entry or Enter where nothing is focused. Handles the event.
+///
+/// A dialog calls it after its contents and before `deinit`, to close on
+/// Escape and press its default button on Enter: a multiline text entry
+/// handles Enter, and a single-line one with `pass_enter` leaves it.
+pub fn keyUnhandled(self: *FloatingWindowWidget, code: dvui.enums.Key) bool {
+    if (dvui.focusedSubwindowId() != self.data().id) return false;
+    const focus_id = dvui.lastFocusedIdInFrameSince(self.prev_last_focus);
+    for (dvui.events()) |*e| {
+        if (e.handled or e.evt != .key) continue;
+        const ke = e.evt.key;
+        if (ke.code != code or ke.action != .down or ke.mod != .none) continue;
+        const target = e.target_widgetId;
+        if (target != null and target != self.data().id and target != focus_id) continue;
+        e.handle(@src(), self.data());
+        return true;
+    }
+    return false;
 }
 
 pub fn processEventsAfter(self: *FloatingWindowWidget) void {
