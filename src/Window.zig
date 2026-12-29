@@ -532,6 +532,12 @@ pub fn addFont(self: *Self, name: []const u8, ttf_bytes: []const u8, ttf_bytes_a
     self.fonts.database.appendAssumeCapacity(source);
 }
 
+/// Ask the family `name` for the code points a font lacks, after the families
+/// added before it and before the system's fonts (`fonts.system_fonts`).
+pub fn addFontFallback(self: *Self, name: []const u8) std.mem.Allocator.Error!void {
+    try self.fonts.fallbackAdd(self.gpa, self.backend, name);
+}
+
 pub fn addEmbeddedFontsFromTheme(self: *Self, theme: *const Theme) void {
     // load any embedded fonts we haven't yet
     loop: for (theme.embedded_fonts) |fs| {

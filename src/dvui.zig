@@ -629,6 +629,15 @@ pub fn addFont(name: []const u8, ttf_bytes: []const u8, ttf_bytes_allocator: ?st
     try currentWindow().addFont(name, ttf_bytes, ttf_bytes_allocator);
 }
 
+/// Ask the family `name` for the code points a font lacks, after its own and
+/// the families added before, and before the system's fonts.  The family is
+/// found as a font's is: added with `addFont` or a theme, or the system's.
+///
+/// Only valid between `Window.begin`and `Window.end`.
+pub fn addFontFallback(name: []const u8) std.mem.Allocator.Error!void {
+    try currentWindow().addFontFallback(name);
+}
+
 /// Get or load the underlying font at an integer size <= font.size (guaranteed
 /// to have a minimum pixel size of 1)
 ///

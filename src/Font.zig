@@ -6,8 +6,10 @@ const Rect = dvui.Rect;
 const Size = dvui.Size;
 
 /// Font represents the parameters that dvui will try to satisfy when rendering
-/// text.  If a matching font is not found, dvui will log an error and use the
-/// internal fallback font.
+/// text.  A family is looked for among the fonts added to dvui, then among the
+/// system's (`Cache.system_fonts`); where it is not found, dvui logs a warning
+/// and uses the internal fallback font.  A code point the font lacks is drawn
+/// from the families of `dvui.addFontFallback`, then from the system's fonts.
 ///
 /// Usually specified with `find`:
 /// const f: Font = .find(.{ .family = "Vera", .size = 12 });
@@ -212,10 +214,12 @@ pub const Source = struct {
     weight: Weight = .normal,
     style: Style = .normal,
 
-    // currently we assume that a single ttf only produces one
     bytes: []const u8, // points to ttf bytes
     /// If not null, this will be used to free ttf_bytes.
     allocator: ?std.mem.Allocator = null,
+    /// The face within `bytes`, of a collection (.ttc); FreeType also takes
+    /// a named instance of a variable font in its upper 16 bits.
+    index: u32 = 0,
 
     pub fn familyName(self: *const Source) []const u8 {
         return string(&self.family);
@@ -551,6 +555,132 @@ pub const FreeType = struct {
 
 test {
     @import("std").testing.refAllDecls(@This());
+}
+
+const FallbackTest = struct {
+    const latin = "FallbackTestLatin";
+    const korean = "FallbackTestKorean";
+    const font: Font = .{ .family = array(latin), .size = 20 };
+    const line = "Latin 한국어";
+
+    fn glyph(codepoint: u32) !Cache.Entry.GlyphInfo {
+        const fce = try dvui.fontCacheGet(font);
+        return fce.glyphInfoGet(dvui.currentWindow().gpa, codepoint);
+    }
+
+    fn same(a: Cache.Entry.GlyphInfo, b: Cache.Entry.GlyphInfo) bool {
+        return a.face == b.face and a.glyph == b.glyph;
+    }
+
+    var without: Size = .{};
+    var with: Size = .{};
+    var checked = false;
+
+    fn frame() !dvui.App.Result {
+        if (font.findSource() == null) {
+            try dvui.addFont(latin, @embedFile("fonts/bitstream-vera/Vera.ttf"), null);
+            try dvui.addFont(korean, @embedFile("fonts/NotoSansKR-Regular.ttf"), null);
+        }
+        if (!checked) {
+            checked = true;
+            // Vera has no Hangul: without a fallback it is the replacement character
+            const replacement = try glyph(std.unicode.replacement_character);
+            try std.testing.expect(same(try glyph('한'), replacement));
+            try std.testing.expectEqual(0, (try glyph('A')).face);
+            without = font.textSize(line);
+
+            // the fallback is asked once it is added, and the entries found without it are dropped
+            try dvui.addFontFallback(korean);
+            try dvui.addFontFallback(korean);
+            try std.testing.expectEqual(1, dvui.currentWindow().fonts.fallbacks.items.len);
+            const han = try glyph('한');
+            try std.testing.expectEqual(1, han.face);
+            try std.testing.expect(han.w > 0 and han.glyph != 0);
+            try std.testing.expectEqual(0, (try glyph('A')).face);
+            // a code point neither font has is the replacement character still
+            try std.testing.expect(same(try glyph(0x0F40), try glyph(std.unicode.replacement_character)));
+            // a default ignorable neither has is drawn as nothing
+            const tag = try glyph(0xE0041);
+            try std.testing.expectEqual(0, tag.advance);
+            try std.testing.expectEqual(Cache.Entry.no_glyph, tag.glyph);
+            // no kerning between glyphs of two faces
+            try std.testing.expectEqual(0, (try dvui.fontCacheGet(font)).kern('A', '한'));
+            with = font.textSize(line);
+        }
+
+        var box = dvui.box(@src(), .{ .dir = .vertical }, .{ .expand = .both, .background = true, .style = .window });
+        defer box.deinit();
+        dvui.labelNoFmt(@src(), line, .{}, .{ .font = font });
+        dvui.labelNoFmt(@src(), "a\u{E0041}b", .{}, .{ .font = font });
+        return .ok;
+    }
+};
+
+test "a code point a font lacks is drawn from the next font" {
+    var t = try dvui.testing.init(.{ .window_size = .{ .w = 400, .h = 120 } });
+    defer t.deinit();
+    FallbackTest.checked = false;
+
+    try dvui.testing.settle(FallbackTest.frame);
+    try std.testing.expect(FallbackTest.checked);
+    // the line is measured with the glyphs it is drawn with, Hangul's, not the replacement's
+    try std.testing.expect(FallbackTest.with.w != FallbackTest.without.w);
+    try std.testing.expect(FallbackTest.with.w > 0);
+}
+
+const SystemTest = struct {
+    const line = "Latin Ελληνικά 日本語 한국어";
+    var checked = false;
+    var system_family: [NAME_MAX_LEN:0]u8 = @splat(0);
+
+    fn frame() !dvui.App.Result {
+        const font: Font = Font.theme(.body).withSize(20);
+        if (!checked) {
+            checked = true;
+            const fce = try dvui.fontCacheGet(font);
+            const gpa = dvui.currentWindow().gpa;
+            const replacement = try fce.glyphInfoGet(gpa, std.unicode.replacement_character);
+            var faces: u32 = 0;
+            var it = std.unicode.Utf8View.initUnchecked(line).iterator();
+            while (it.nextCodepoint()) |cp| {
+                if (cp == ' ') continue;
+                const gi = try fce.glyphInfoGet(gpa, cp);
+                if (gi.face == replacement.face and gi.glyph == replacement.glyph) {
+                    std.debug.print("U+{X} is not in the system's fonts\n", .{cp});
+                    return error.TestUnexpectedResult;
+                }
+                try std.testing.expect(gi.w > 0);
+                faces = @max(faces, gi.face);
+            }
+            // Vera has no kana, kanji nor Hangul
+            try std.testing.expect(faces > 0);
+            // measured as drawn
+            try std.testing.expect(font.textSize("日本語").w > 0);
+
+            // a family that was not added is found among the system's fonts
+            var buf: [4096]u8 = undefined;
+            const m = @import("fontconfig.zig").match(.{ .codepoint = '日' }, &buf).?;
+            system_family = array(m.family[0..@min(m.family.len, NAME_MAX_LEN)]);
+            const system_font: Font = .{ .family = system_family, .size = 20 };
+            const entry = try dvui.fontCacheGet(system_font);
+            try std.testing.expect(std.mem.startsWith(u8, entry.name, string(&system_family)));
+        }
+
+        var box = dvui.box(@src(), .{ .dir = .vertical }, .{ .expand = .both, .background = true, .style = .window });
+        defer box.deinit();
+        dvui.labelNoFmt(@src(), line, .{}, .{ .font = font });
+        return .ok;
+    }
+};
+
+test "a line of Latin, Greek, Japanese and Korean is drawn with the system's fonts" {
+    if (!@import("fontconfig.zig").available()) return error.SkipZigTest;
+    var t = try dvui.testing.init(.{ .window_size = .{ .w = 500, .h = 80 }, .system_fonts = true });
+    defer t.deinit();
+    SystemTest.checked = false;
+
+    try dvui.testing.settle(SystemTest.frame);
+    try std.testing.expect(SystemTest.checked);
 }
 
 test "DOCIMG synthetic bold from a family with only a regular face" {
