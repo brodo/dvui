@@ -206,6 +206,10 @@ pub const TextOptions = struct {
     sel_start: ?usize = null,
     sel_end: ?usize = null,
     sel_color: ?Color = null,
+    /// A part of `text` underlined, by its byte offsets, as the access key of
+    /// a menu item.  Drawn as `Font.underline` is, under that part alone.
+    underline_start: ?usize = null,
+    underline_end: ?usize = null,
     debug: bool = false,
     kerning: ?bool = null,
     kern_in: ?[]u32 = null,
@@ -313,6 +317,11 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
     // if we will definitely have a selected region or not
     const sel: bool = sel_start < sel_end;
 
+    const ul_start: usize = @min(opts.underline_start orelse 0, utf8_text.len);
+    const ul_end: usize = @min(opts.underline_end orelse 0, utf8_text.len);
+    var ul_start_x: ?f32 = null;
+    var ul_end_x: f32 = x;
+
     const atlas_size: Size = .{ .w = @floatFromInt(texture_atlas.width), .h = @floatFromInt(texture_atlas.height) };
 
     var bytes_seen: usize = 0;
@@ -352,6 +361,7 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
             }
         }
 
+        const byte_at = i;
         i += cplen;
         last_codepoint = codepoint;
 
@@ -372,6 +382,11 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
 
         const nextx = x + adv * target_fraction;
         const leftx = x + gi.leftBearing * target_fraction;
+
+        if (byte_at >= ul_start and byte_at < ul_end) {
+            if (ul_start_x == null) ul_start_x = x;
+            ul_end_x = nextx;
+        }
 
         if (sel) {
             bytes_seen += std.unicode.utf8CodepointSequenceLength(codepoint) catch unreachable;
@@ -462,15 +477,21 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
             .fill(.{}, .{ .color = .{ .color = opts.sel_color orelse dvui.themeGet().focus }, .fade = 0 });
     }
 
-    if (opts.font.underline) |u| {
-        if (u.thick > 0) {
-            var topleft: dvui.Point.Physical = .{ .x = start.x, .y = start.y + fce_ascent + (fce.em_height * 0.2) };
+    const underlines = [_]?struct { from: f32, to: f32, u: Font.Underline }{
+        if (opts.font.underline) |u| .{ .from = start.x, .to = max_x, .u = u } else null,
+        if (ul_start_x) |from| .{ .from = from, .to = ul_end_x, .u = opts.font.underline orelse .{} } else null,
+    };
+    for (underlines) |maybe| {
+        const ul = maybe orelse continue;
+        if (ul.u.thick > 0) {
+            var topleft: dvui.Point.Physical = .{ .x = ul.from, .y = start.y + fce_ascent + (fce.em_height * 0.2) };
             if (cw.snap_to_pixels) {
                 // x should already be snapped
                 topleft.y = @round(topleft.y);
             }
 
-            const botright: dvui.Point.Physical = .{ .x = max_x, .y = topleft.y + @max(1.0 * opts.rs.s, fce.em_height * u.thick) };
+            const thick = @max(1.0 * opts.rs.s, fce.em_height * ul.u.thick);
+            const botright: dvui.Point.Physical = .{ .x = ul.to, .y = topleft.y + thick };
 
             Rect.Physical.fromPoint(topleft).toPoint(botright).fill(.{}, .{ .color = .{ .color = color }, .fade = 0 });
         }

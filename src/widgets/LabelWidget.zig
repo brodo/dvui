@@ -43,6 +43,11 @@ pub const InitOptions = struct {
     sel_end: ?usize = null,
     sel_color: ?dvui.Color = null,
 
+    /// A part of the text underlined, by its byte offsets, as the access key
+    /// of a menu item.  See `dvui.labelAccessKey`.
+    underline_start: ?usize = null,
+    underline_end: ?usize = null,
+
     pub fn gravityGet(self: InitOptions) Options.Gravity {
         return .{ .x = self.align_x, .y = self.align_y };
     }
@@ -153,6 +158,8 @@ pub fn draw(self: *LabelWidget) void {
     const sel_start = self.init_options.sel_start;
     const sel_end = self.init_options.sel_end;
     const sel_color = self.init_options.sel_color;
+    const ul_start = self.init_options.underline_start;
+    const ul_end = self.init_options.underline_end;
     const oldclip = if (rot == 0.0) dvui.clip(rs.r) else dvui.clipGet();
     var iter = std.mem.splitScalar(u8, self.label_str, '\n');
     var line_height_adj: ?f32 = null;
@@ -235,6 +242,8 @@ pub fn draw(self: *LabelWidget) void {
             .sel_start = if (sel_start) |ss| ss -| line_start else null,
             .sel_end = if (sel_end) |se| se -| line_start else null,
             .sel_color = sel_color,
+            .underline_start = if (ul_start) |us| us -| line_start else null,
+            .underline_end = if (ul_end) |ue| ue -| line_start else null,
         }) catch |err| {
             dvui.logError(@src(), err, "Failed to render text: {s}", .{line});
         };
@@ -263,6 +272,8 @@ pub fn draw(self: *LabelWidget) void {
                     .sel_start = if (sel_start) |ss| ss -| tail_start else null,
                     .sel_end = if (sel_end) |se| se -| tail_start else null,
                     .sel_color = sel_color,
+                    .underline_start = if (ul_start) |us| us -| tail_start else null,
+                    .underline_end = if (ul_end) |ue| ue -| tail_start else null,
                 }) catch |err| {
                     dvui.logError(@src(), err, "Failed to render text after ellipses: {s}", .{c.tail});
                 };

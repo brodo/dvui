@@ -4451,8 +4451,76 @@ pub fn menu(src: std.builtin.SourceLocation, dir: enums.Direction, opts: Options
     return ret;
 }
 
+/// The menu bar of the current subwindow: a horizontal menu whose items F10,
+/// a press of Alt alone and Alt with an item's access key reach from anywhere
+/// in the subwindow.  See `MenuWidget.InitOptions.menu_bar`.
+///
+/// Only valid between `Window.begin`and `Window.end`.
+pub fn menuBar(src: std.builtin.SourceLocation, opts: Options) *MenuWidget {
+    var ret = widgetAlloc(MenuWidget);
+    ret.init(src, .{ .dir = .horizontal, .menu_bar = true }, opts);
+    return ret;
+}
+
+/// Whether the access keys of menu items are underlined now, by
+/// `Window.access_key_underline`: always, or while Alt is held with no other
+/// modifier and while the keyboard has moved the focus into the menu bar.
+///
+/// Only valid between `Window.begin`and `Window.end`.
+pub fn accessKeysShown() bool {
+    const cw = currentWindow();
+    const mod = cw.modifiers;
+    return switch (cw.access_key_underline) {
+        .always => true,
+        .alt => cw.access_keys_cued or
+            (mod.alt() and !mod.control() and !mod.command() and !mod.shift() and !mod.has(.altgr)),
+    };
+}
+
+/// The byte offsets of the access key `key` in `label_str`: its first
+/// character that is `key`, ASCII letters without regard to case.
+pub fn accessKeyIndex(label_str: []const u8, key: u21) ?struct { start: usize, end: usize } {
+    const want = if (key < 128) std.ascii.toLower(@intCast(key)) else key;
+    var it = (std.unicode.Utf8View.init(label_str) catch return null).iterator();
+    var at: usize = 0;
+    while (it.nextCodepoint()) |cp| {
+        const len = std.unicode.utf8CodepointSequenceLength(cp) catch return null;
+        const folded = if (cp < 128) std.ascii.toLower(@intCast(cp)) else cp;
+        if (folded == want) return .{ .start = at, .end = at + len };
+        at += len;
+    }
+    return null;
+}
+
+/// A label with its access key `access_key` underlined while
+/// `accessKeysShown`, for an item of a menu that draws its own contents.
+///
+/// Only valid between `Window.begin`and `Window.end`.
+pub fn labelAccessKey(src: std.builtin.SourceLocation, label_str: []const u8, access_key: ?u21, init_opts: LabelWidget.InitOptions, opts: Options) void {
+    var label_init = init_opts;
+    if (access_key) |key| if (accessKeysShown()) if (accessKeyIndex(label_str, key)) |at| {
+        label_init.underline_start = at.start;
+        label_init.underline_end = at.end;
+    };
+    labelNoFmt(src, label_str, label_init, opts);
+}
+
+/// The words of the key of a menu item's command, at the item's right end, for
+/// an item of a menu that draws its own contents: put it after the label in a
+/// horizontal box that expands.
+///
+/// Only valid between `Window.begin`and `Window.end`.
+pub fn menuItemShortcut(src: std.builtin.SourceLocation, text: []const u8, opts: Options) void {
+    const defaults: Options = .{ .gravity_x = 1.0, .margin = .{ .x = 24 }, .role = .none };
+    labelNoFmt(src, text, .{}, defaults.override(opts));
+}
+
+/// An item of a menu with a label, its access key underlined while
+/// `accessKeysShown` and its shortcut at its right end, as `init_opts` give
+/// them.  Returns a rect where the item was picked.
 pub fn menuItemLabel(src: std.builtin.SourceLocation, label_str: []const u8, init_opts: MenuItemWidget.InitOptions, opts: Options) ?Rect.Natural {
-    var mi = menuItem(src, init_opts, opts);
+    const item_opts = if (init_opts.shortcut != null) (Options{ .expand = .horizontal }).override(opts) else opts;
+    var mi = menuItem(src, init_opts, item_opts);
 
     const labelopts = mi.style().strip().override(.{ .label = .{ .for_id = mi.data().id } });
 
@@ -4461,7 +4529,14 @@ pub fn menuItemLabel(src: std.builtin.SourceLocation, label_str: []const u8, ini
         ret = r;
     }
 
-    labelNoFmt(@src(), label_str, .{}, labelopts);
+    if (init_opts.shortcut) |shortcut| {
+        var line = box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal });
+        defer line.deinit();
+        labelAccessKey(@src(), label_str, init_opts.access_key, .{}, labelopts.override(.{ .expand = .horizontal }));
+        menuItemShortcut(@src(), shortcut, mi.style().strip());
+    } else {
+        labelAccessKey(@src(), label_str, init_opts.access_key, .{}, labelopts);
+    }
 
     mi.deinit();
 

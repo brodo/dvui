@@ -33,10 +33,11 @@ pub fn menus() void {
         var hbox = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal });
         defer hbox.deinit();
         {
-            var m = dvui.menu(@src(), .horizontal, .{});
+            // F10 or Alt focuses the bar, Alt+F opens File; letters pick the items
+            var m = dvui.menuBar(@src(), .{});
             defer m.deinit();
 
-            if (dvui.menuItemLabel(@src(), "File", .{ .submenu = true }, .{})) |r| {
+            if (dvui.menuItemLabel(@src(), "File", .{ .submenu = true, .access_key = 'f' }, .{})) |r| {
                 var fw = dvui.floatingMenu(@src(), .{ .from = r }, .{});
                 defer fw.deinit();
 
@@ -44,12 +45,13 @@ pub fn menus() void {
 
                 _ = dvui.checkbox(@src(), &checkbox_bool, "Checkbox", .{});
 
-                if (dvui.menuItemLabel(@src(), "Dialog", .{}, .{ .expand = .horizontal }) != null) {
+                const dialog: dvui.MenuItemWidget.InitOptions = .{ .access_key = 'd', .shortcut = "Ctrl+D" };
+                if (dvui.menuItemLabel(@src(), "Dialog", dialog, .{ .expand = .horizontal }) != null) {
                     fw.close();
                     Examples.show_dialog = true;
                 }
 
-                if (dvui.menuItemLabel(@src(), "Focus Tab 3", .{}, .{ .expand = .horizontal }) != null) {
+                if (dvui.menuItemLabel(@src(), "Focus Tab 3", .{ .access_key = 't' }, .{ .expand = .horizontal }) != null) {
                     fw.close();
                     if (dvui.dataGet(null, vbox.data().id, "tab3_id", dvui.Id)) |wid| {
                         const subwindowId = dvui.dataGet(null, vbox.data().id, "tab3_subwindow_id", dvui.Id) orelse unreachable;
@@ -57,12 +59,12 @@ pub fn menus() void {
                     }
                 }
 
-                if (dvui.menuItemLabel(@src(), "Close Menu", .{}, .{ .expand = .horizontal }) != null) {
+                if (dvui.menuItemLabel(@src(), "Close Menu", .{ .access_key = 'c' }, .{ .expand = .horizontal }) != null) {
                     fw.close();
                 }
             }
 
-            if (dvui.menuItemLabel(@src(), "Edit", .{ .submenu = true }, .{})) |r| {
+            if (dvui.menuItemLabel(@src(), "Edit", .{ .submenu = true, .access_key = 'e' }, .{})) |r| {
                 var fw = dvui.floatingMenu(@src(), .{ .from = r }, .{});
                 defer fw.deinit();
                 _ = dvui.menuItemLabel(@src(), "Dummy", .{}, .{ .expand = .horizontal });

@@ -28,6 +28,22 @@ pub const InitOptions = struct {
     submenu: bool = false,
     highlight_only: bool = false,
     focus_as_outline: bool = false,
+
+    /// The access key of the item, a letter or digit of its label, which
+    /// `dvui.menuItemLabel` underlines while `dvui.accessKeysShown`.  Typed
+    /// in its open menu, alone or with Alt, it picks the item; with Alt, it
+    /// picks an item of a menu that is not floating, as a menu bar, where the
+    /// focus is in that menu, and in a `dvui.menuBar` wherever the focus is
+    /// in its subwindow.  Where several items of a menu have the key, it
+    /// moves the focus to the next of them and picks none.  An item that
+    /// opens a submenu opens it.  ASCII letters match without regard to case;
+    /// another character matches the text typed.
+    access_key: ?u21 = null,
+
+    /// The words of the key of the item's command, as "Ctrl+S", which
+    /// `dvui.menuItemLabel` draws at the item's right end.  The program acts
+    /// on the key itself.
+    shortcut: ?[]const u8 = null,
 };
 
 wd: WidgetData,
@@ -54,12 +70,27 @@ pub fn init(self: *MenuItemWidget, src: std.builtin.SourceLocation, init_opts: I
 
     if (self.init_opts.submenu) menu().?.submenu_menuItem_this_frame = true;
 
+    // picked by its access key in the frame before, see `MenuWidget.accessKey`
+    if (dvui.dataGet(null, self.data().id, "_access_picked", void) != null) {
+        dvui.dataRemove(null, self.data().id, "_access_picked");
+        self.activated = true;
+    }
+    if (menu()) |m| if (m.first_item == null) {
+        m.first_item = self.data().id;
+    };
+
     self.data().borderAndBackground(.{});
 
     dvui.parentSet(self.widget());
     if (self.data().accesskit_node()) |ak_node| {
         AccessKit.nodeAddAction(ak_node, AccessKit.Action.focus);
         AccessKit.nodeAddAction(ak_node, AccessKit.Action.click);
+        if (self.init_opts.access_key) |key| {
+            var buf: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(key, &buf) catch 0;
+            if (len > 0) AccessKit.nodeSetAccessKeyWithLength(ak_node, &buf, len);
+        }
+        if (self.init_opts.shortcut) |sc| AccessKit.nodeSetKeyboardShortcutWithLength(ak_node, sc.ptr, sc.len);
     }
 }
 
@@ -300,6 +331,9 @@ pub fn processEvent(self: *MenuItemWidget, e: *Event) void {
 pub fn deinit(self: *MenuItemWidget) void {
     defer if (dvui.widgetIsAllocated(self)) dvui.widgetFree(self);
     defer self.* = undefined;
+    if (self.init_opts.access_key) |key| if (menu()) |m| {
+        m.accessKeyAdd(.{ .key = key, .id = self.data().id, .submenu = self.init_opts.submenu });
+    };
     self.data().minSizeSetAndRefresh();
     self.data().minSizeReportToParent();
     dvui.parentReset(self.data().id, self.data().parent);
