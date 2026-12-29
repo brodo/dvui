@@ -60,7 +60,9 @@ pub const InitOptions = struct {
     disabled: bool = false,
 
     /// Why the item is disabled, shown as its tooltip while the pointer rests
-    /// on it, and told to AccessKit as its description.  Read only where
+    /// on it and while the keyboard moved the focus to it
+    /// (`FloatingTooltipWidget.InitOptions.focus_id`), and told to AccessKit
+    /// as its description.  Read only where
     /// `disabled` is true.
     disabled_reason: ?[]const u8 = null,
 
@@ -447,7 +449,11 @@ pub fn deinit(self: *MenuItemWidget) void {
     defer if (dvui.widgetIsAllocated(self)) dvui.widgetFree(self);
     defer self.* = undefined;
     if (self.init_opts.disabled) if (self.init_opts.disabled_reason) |why| {
-        dvui.tooltip(@src(), .{ .active_rect = self.data().borderRectScale().r }, "{s}", .{why}, .{});
+        const at: dvui.FloatingTooltipWidget.InitOptions = .{
+            .active_rect = self.data().borderRectScale().r,
+            .focus_id = self.data().id,
+        };
+        dvui.tooltip(@src(), at, "{s}", .{why}, .{});
     };
     if (menu()) |m| {
         const id = self.data().id;

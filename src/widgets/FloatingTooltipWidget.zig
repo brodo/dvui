@@ -55,6 +55,19 @@ pub const InitOptions = struct {
     /// Scale applied on top of `windowNaturalScale` (so 1.0 means natural
     /// scale).  If null, match the scale of the current parent.
     scale: ?f32 = null,
+
+    /// The widget whose focus shows the tooltip too, as Windows and GTK show
+    /// a control's tooltip at the keyboard's focus: while the widget has the
+    /// focus and the keyboard moved it there, the tooltip shows after
+    /// `delay`, placed by `active_rect` (`.sticky` places it below it, as
+    /// `.vertical`).  A move of the focus by a click shows it only by the
+    /// pointer.  It hides as the focus leaves the widget or a pointer is
+    /// pressed, and until the focus leaves and comes back on Escape, Ctrl, any
+    /// other key but a modifier pressed while it shows, and as the pointer
+    /// begins to show another tooltip.  `dvui.tooltip` tells AccessKit its
+    /// text as the widget's description where the widget has none.  Null for
+    /// a tooltip the pointer alone shows.
+    focus_id: ?dvui.Id = null,
 };
 
 parent_tooltip: ?*FloatingTooltipWidget = null,
@@ -74,13 +87,15 @@ options: Options,
 init_options: InitOptions,
 showing: bool = false,
 mouse_good_this_frame: bool = false,
+focus_good_this_frame: bool = false,
 installed: bool = false,
 tt_child_shown: bool = false,
 
 /// FloatingTooltipWidget is a subwindow to show temporary floating tooltips,
 /// possibly nested. It doesn't focus itself (as a subwindow).
 ///
-/// Will show when the mouse is in the active rect.
+/// Will show when the mouse is in the active rect, and while the keyboard's
+/// focus is on the widget `InitOptions.focus_id` names.
 ///
 /// Will stop if the mouse is outside the active rect AND outside
 /// FloatingTooltipWidget's rect AND no nested FloatingTooltipWidget is still
@@ -118,6 +133,8 @@ pub fn init(self: *FloatingTooltipWidget, src: std.builtin.SourceLocation, init_
 
     // if a rect got passed, we don't want to also pass it to scaler
     self.options.rect = null;
+    // the tag names the tooltip, not the scaler in it
+    self.options.tag = null;
 
     if (dvui.dataGet(null, self.wd.id, "_showing", bool)) |showing| self.showing = showing;
 }
@@ -139,12 +156,22 @@ pub fn shown(self: *FloatingTooltipWidget) bool {
             self.mouse_good_this_frame = true;
             if (!self.showing) {
                 self.showing = true;
+                // a tooltip shown at the focus hides as the pointer begins to show this one
+                dvui.currentWindow().tooltip_by_pointer = self.data().id;
+                dvui.refresh(null, @src(), self.data().id);
             }
         }
     }
 
+    if (self.focusShows()) {
+        self.focus_good_this_frame = true;
+        self.showing = true;
+    }
+
     if (self.showing) {
-        switch (self.init_options.position) {
+        const position = self.init_options.position;
+        const at_focus = self.focus_good_this_frame and !self.mouse_good_this_frame;
+        switch (if (position == .sticky and at_focus) .vertical else position) {
             .horizontal, .vertical => |o| {
                 const ar = self.init_options.active_rect.toNatural();
                 const r = Rect.Natural.fromPoint(ar.topLeft()).toSize(.cast(self.data().rect.size()));
@@ -184,6 +211,45 @@ pub fn shown(self: *FloatingTooltipWidget) bool {
         return true;
     }
 
+    return false;
+}
+
+/// Whether the keyboard's focus shows the tooltip this frame.  See
+/// `InitOptions.focus_id`.
+fn focusShows(self: *FloatingTooltipWidget) bool {
+    const focus_id = self.init_options.focus_id orelse return false;
+    const id = self.data().id;
+    const cw = dvui.currentWindow();
+    if (dvui.focusedWidgetId() != focus_id or !cw.focus_by_keyboard) {
+        dvui.dataRemove(null, id, "_focus_shown");
+        dvui.dataRemove(null, id, "_focus_dismissed");
+        return false;
+    }
+    if (dvui.dataGet(null, id, "_focus_dismissed", bool) != null) return false;
+    // shown the frame before: a key or a tooltip of the pointer since hides it
+    if (dvui.dataGet(null, id, "_focus_shown", bool) != null) {
+        const by_pointer = cw.tooltip_by_pointer orelse cw.tooltip_by_pointer_prev;
+        if ((by_pointer != null and by_pointer.? != id) or keyPressed()) {
+            dvui.dataRemove(null, id, "_focus_shown");
+            dvui.dataSet(null, id, "_focus_dismissed", true);
+            dvui.refresh(null, @src(), id);
+            return false;
+        }
+    }
+    dvui.dataSet(null, id, "_focus_shown", true);
+    return true;
+}
+
+/// Whether a key was pressed this frame that hides a tooltip shown at the
+/// focus: any but a modifier, and Ctrl, which Windows dismisses a tooltip by.
+fn keyPressed() bool {
+    for (dvui.events()) |*e| switch (e.evt) {
+        .key => |ke| if (ke.action != .up) switch (ke.code) {
+            .left_control, .right_control => return true,
+            else => if (!ke.code.isModifier()) return true,
+        },
+        else => {},
+    };
     return false;
 }
 
@@ -254,7 +320,8 @@ pub fn deinit(self: *FloatingTooltipWidget) void {
     } else {
         // don't store showing if mouse is outside trigger and tooltip which will close it next frame
         dvui.dataRemove(null, self.data().id, "_showing");
-        dvui.refresh(null, @src(), self.data().id); // refresh with new hidden state
+        // shown at the focus, it is shown again by the focus next frame
+        if (!self.focus_good_this_frame) dvui.refresh(null, @src(), self.data().id); // refresh with new hidden state
     }
 
     self.scaler.deinit();
@@ -284,4 +351,129 @@ pub fn easing(t: f32) f32 {
 
 test {
     @import("std").testing.refAllDecls(@This());
+}
+
+const TestTips = struct {
+    const names = [_][]const u8{ "first", "second", "third" };
+    const tips = [_][]const u8{ "first.tip", "second.tip", "third.tip" };
+
+    /// Three buttons, each with a tooltip its focus shows too.
+    fn frame() !dvui.App.Result {
+        for (names, tips, 0..) |name, tip, i| {
+            var bw: dvui.ButtonWidget = undefined;
+            bw.init(@src(), .{}, .{ .tag = name, .id_extra = i });
+            bw.processEvents();
+            bw.drawBackground();
+            dvui.labelNoFmt(@src(), name, .{}, .{});
+            bw.drawFocus();
+            const at: InitOptions = .{ .active_rect = bw.data().borderRectScale().r, .focus_id = bw.data().id };
+            bw.deinit();
+            dvui.tooltip(@src(), at, "{s}", .{tip}, .{ .tag = tip, .id_extra = i });
+        }
+        return .ok;
+    }
+
+    fn shown(tip: []const u8) bool {
+        const t = dvui.tagGet(tip) orelse return false;
+        return t.visible;
+    }
+
+    /// The pointer away from every widget.
+    fn away() !void {
+        const r = dvui.windowRectPixels();
+        _ = try dvui.currentWindow().addEventMouseMotion(.{ .pt = .{ .x = r.w - 10, .y = r.h - 10 } });
+        try dvui.testing.settle(frame);
+    }
+
+    fn key(code: dvui.enums.Key, mod: dvui.enums.Mod) !void {
+        try dvui.testing.pressKey(code, mod);
+        try dvui.testing.settle(frame);
+    }
+};
+
+test "a tooltip shows at the focus the keyboard moved, at its widget, until a key or the focus leaves" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    try dvui.testing.settle(TestTips.frame);
+    try TestTips.away();
+
+    // a click moves the focus and shows no tooltip once the pointer leaves
+    try dvui.testing.moveTo("first");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(TestTips.frame);
+    try dvui.testing.expectFocused("first");
+    try TestTips.away();
+    try std.testing.expect(!TestTips.shown("first.tip"));
+
+    // Tab shows the tooltip of the widget it reaches, beside the widget
+    try TestTips.key(.tab, .none);
+    try dvui.testing.expectFocused("second");
+    try std.testing.expect(TestTips.shown("second.tip"));
+    try std.testing.expect(!TestTips.shown("first.tip"));
+    const button = (try dvui.testing.tagGet("second")).rect;
+    const tip = (try dvui.testing.tagGet("second.tip")).rect;
+    // at the button's right end, where the pointer is not
+    try std.testing.expect(tip.x > button.x + button.w / 2);
+    try std.testing.expect(tip.y <= button.y + button.h and tip.y + tip.h >= button.y);
+
+    // a modifier alone keeps it; Escape hides it until the focus comes back
+    try TestTips.key(.left_shift, .none);
+    try std.testing.expect(TestTips.shown("second.tip"));
+    try TestTips.key(.escape, .none);
+    try std.testing.expect(!TestTips.shown("second.tip"));
+    try TestTips.key(.tab, .lshift);
+    try dvui.testing.expectFocused("first");
+    try std.testing.expect(TestTips.shown("first.tip"));
+    try std.testing.expect(!TestTips.shown("second.tip"));
+    try TestTips.key(.tab, .none);
+    try std.testing.expect(TestTips.shown("second.tip"));
+
+    // a key that acts hides it, and so does Ctrl
+    try TestTips.key(.space, .none);
+    try dvui.testing.expectFocused("second");
+    try std.testing.expect(!TestTips.shown("second.tip"));
+    try TestTips.key(.tab, .none);
+    try std.testing.expect(TestTips.shown("third.tip"));
+    try TestTips.key(.left_control, .lcontrol);
+    try std.testing.expect(!TestTips.shown("third.tip"));
+
+    // the pointer showing another tooltip hides it
+    try TestTips.key(.tab, .lshift);
+    try std.testing.expect(TestTips.shown("second.tip"));
+    try dvui.testing.moveTo("first");
+    try dvui.testing.settle(TestTips.frame);
+    try std.testing.expect(TestTips.shown("first.tip"));
+    try std.testing.expect(!TestTips.shown("second.tip"));
+    try TestTips.away();
+    try std.testing.expect(!TestTips.shown("second.tip"));
+
+    // a press of the pointer hides it
+    try TestTips.key(.tab, .none);
+    try std.testing.expect(TestTips.shown("third.tip"));
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(TestTips.frame);
+    try std.testing.expect(!TestTips.shown("third.tip"));
+}
+
+test "a tooltip without a focus_id shows by the pointer alone" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    const Plain = struct {
+        fn frame() !dvui.App.Result {
+            var bw: dvui.ButtonWidget = undefined;
+            bw.init(@src(), .{}, .{ .tag = "plain" });
+            bw.processEvents();
+            bw.drawBackground();
+            bw.drawFocus();
+            const r = bw.data().borderRectScale().r;
+            bw.deinit();
+            dvui.tooltip(@src(), .{ .active_rect = r }, "plain", .{}, .{ .tag = "plain.tip" });
+            return .ok;
+        }
+    };
+    try dvui.testing.settle(Plain.frame);
+    try dvui.testing.pressKey(.tab, .none);
+    try dvui.testing.settle(Plain.frame);
+    try dvui.testing.expectFocused("plain");
+    try std.testing.expect(!TestTips.shown("plain.tip"));
 }

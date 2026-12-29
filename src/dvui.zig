@@ -4217,7 +4217,9 @@ pub fn context(src: std.builtin.SourceLocation, init_opts: ContextWidget.InitOpt
     return ret;
 }
 
-/// Show a floating text tooltip as long as the mouse is inside init_opts.active_rect.
+/// Show a floating text tooltip as long as the mouse is inside init_opts.active_rect,
+/// and while the keyboard's focus is on the widget init_opts.focus_id names, whose
+/// description for AccessKit the text is where it has none.
 ///
 /// Use init_opts.interactive = true to allow mouse interaction with the
 /// tooltip contents.
@@ -4230,6 +4232,18 @@ pub fn tooltip(src: std.builtin.SourceLocation, init_opts: FloatingTooltipWidget
         .padding = Rect.all(6),
     };
     const options = defaults.override(opts);
+    if (accesskit_enabled) if (init_opts.focus_id) |focus_id| {
+        if (currentWindow().accesskit.nodes.get(focus_id)) |ak_node| describe: {
+            if (AccessKit.nodeDescription(ak_node)) |described| {
+                AccessKit.stringFree(described);
+                break :describe;
+            }
+            var str_builder: std.Io.Writer.Allocating = .init(currentWindow().arena());
+            str_builder.writer.print(fmt, fmt_args) catch {};
+            const text = str_builder.written();
+            AccessKit.nodeSetDescriptionWithLength(ak_node, text.ptr, text.len);
+        }
+    };
     tt.init(src, init_opts, options);
     if (tt.shown()) {
         var tl2 = dvui.textLayout(@src(), .{}, options.strip());
