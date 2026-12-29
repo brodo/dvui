@@ -1276,9 +1276,10 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
             if (self.history == null and (e.evt.key.matchBind("undo") or e.evt.key.matchBind("redo")))
                 break :blk;
 
-            // the keys of a menu bar, `dvui.menuBar`, and those that type no
-            // text are for what holds the entry
-            if (forMenuBar(e) or typesNoText(e.evt.key.code)) break :blk;
+            // the keys of a menu bar, `dvui.menuBar`, those that type no text
+            // and the chords with Control or Command the entry binds nothing
+            // to are for what holds the entry
+            if (forMenuBar(e) or typesNoText(e.evt.key.code) or forWindow(e)) break :blk;
 
             switch (e.evt.key.code) {
                 .escape => {}, // used to exit a popup
@@ -1310,12 +1311,50 @@ fn forMenuBar(e: *const Event) bool {
     if (ke.code == .left_alt or ke.code == .right_alt) return true;
     if (ke.matchBind("menu_bar")) return true;
     if (!ke.mod.alt() or ke.mod.control() or ke.mod.command() or ke.mod.has(.altgr)) return false;
+    return !typesText(e);
+}
+
+/// Whether the event after the key event `e` is text, so that the key typed it.
+fn typesText(e: *const Event) bool {
     const evts = dvui.events();
     for (evts, 0..) |*other, i| {
         if (other != e) continue;
-        return i + 1 >= evts.len or evts[i + 1].evt != .text;
+        return i + 1 < evts.len and evts[i + 1].evt == .text;
     }
-    return true;
+    return false;
+}
+
+/// The keybinds of `Window.keybinds` the entry or its `TextLayoutWidget`
+/// answers.  A chord that matches one stays the entry's in each of its actions,
+/// its press, its repeat and its release.
+const entry_binds = [_][]const u8{
+    "undo",             "redo",             "cut",                  "copy",
+    "paste",            "select_all",       "next_widget",          "prev_widget",
+    "text_start",       "text_end",         "text_start_select",    "text_end_select",
+    "line_start",       "line_end",         "line_start_select",    "line_end_select",
+    "word_left",        "word_right",       "word_left_select",     "word_right_select",
+    "char_left",        "char_right",       "char_left_select",     "char_right_select",
+    "char_up",          "char_down",        "char_up_select",       "char_down_select",
+    "paragraph_up",     "paragraph_down",   "paragraph_up_select",  "paragraph_down_select",
+    "page_up",          "page_down",        "page_up_select",       "page_down_select",
+    "delete_prev_word", "delete_next_word", "delete_to_line_start", "delete_to_line_end",
+};
+
+/// Whether the key event `e`, which the entry has no use for, is an accelerator
+/// of what holds the entry: a key with Control or Command that matches none of
+/// `entry_binds` and types no text, as Control+N does on Windows and Linux and
+/// Command+N on macOS.  A key with AltGr, or with Control and Alt, is none, as
+/// Windows reports AltGr as Control with Alt; nor is a modifier pressed alone,
+/// which begins a chord the entry may take.
+fn forWindow(e: *const Event) bool {
+    const ke = e.evt.key;
+    if (!ke.mod.control() and !ke.mod.command()) return false;
+    if (ke.mod.has(.altgr) or (ke.mod.control() and ke.mod.alt())) return false;
+    if (ke.code.isModifier()) return false;
+    for (entry_binds) |name| {
+        if (ke.matchBind(name)) return false;
+    }
+    return !typesText(e);
 }
 
 /// Whether `code` is a key that types no text with any modifier in any layout,

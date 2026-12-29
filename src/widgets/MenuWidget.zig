@@ -640,7 +640,9 @@ const TestBar = struct {
 
     /// The keybinds the window answers after its content, and the last of them
     /// that reached it.
-    const window_binds = [_][]const u8{ "test_f6", "test_f8", "test_d" };
+    const window_binds = [_][]const u8{
+        "test_f6", "test_f8", "test_d", "test_ctrl_n", "test_ctrl_shift_o", "test_ctrl_a", "test_ctrl_alt_e",
+    };
     var reached: ?[]const u8 = null;
 
     fn bindForWindow() !void {
@@ -648,6 +650,10 @@ const TestBar = struct {
         try cw.keybinds.put(cw.gpa, "test_f6", .{ .key = .f6 });
         try cw.keybinds.put(cw.gpa, "test_f8", .{ .key = .f8 });
         try cw.keybinds.put(cw.gpa, "test_d", .{ .key = .d });
+        try cw.keybinds.put(cw.gpa, "test_ctrl_n", .{ .key = .n, .control = true, .shift = false });
+        try cw.keybinds.put(cw.gpa, "test_ctrl_shift_o", .{ .key = .o, .control = true, .shift = true });
+        try cw.keybinds.put(cw.gpa, "test_ctrl_a", .{ .key = .a, .control = true });
+        try cw.keybinds.put(cw.gpa, "test_ctrl_alt_e", .{ .key = .e, .control = true, .alt = true });
     }
 
     var entry_buffer: [32]u8 = @splat(0);
@@ -884,6 +890,46 @@ test "with a text entry focused, the window takes F6 and F8 with any modifier, a
     try dvui.testing.settle(TestBar.frame);
     try TestBar.key(.d, .none);
     try std.testing.expectEqualStrings("test_d", TestBar.reached orelse "");
+}
+
+test "with a text entry focused, the window takes Ctrl with a key the entry binds nothing to" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    defer TestBar.reached = null;
+
+    try TestBar.bindForWindow();
+    try TestBar.startInEntry();
+    try TestBar.keyTyping(.a, .none, "a");
+    try TestBar.keyTyping(.b, .none, "b");
+
+    var ctrl_shift: enums.Mod = .lcontrol;
+    ctrl_shift.combine(.lshift);
+    const presses = [_]struct { code: enums.Key, mod: enums.Mod, bind: []const u8 }{
+        .{ .code = .n, .mod = .lcontrol, .bind = "test_ctrl_n" },
+        .{ .code = .o, .mod = ctrl_shift, .bind = "test_ctrl_shift_o" },
+    };
+    for (presses) |p| {
+        TestBar.reached = null;
+        try TestBar.key(p.code, p.mod);
+        try std.testing.expectEqualStrings(p.bind, TestBar.reached orelse "");
+        try dvui.testing.expectFocused("entry");
+        try std.testing.expectEqualStrings("ab", TestBar.entry_text);
+    }
+
+    // Ctrl+A is the entry's: it selects the text, which a letter then replaces
+    TestBar.reached = null;
+    try TestBar.key(.a, .lcontrol);
+    try std.testing.expectEqual(null, TestBar.reached);
+    try TestBar.keyTyping(.x, .none, "x");
+    try std.testing.expectEqualStrings("x", TestBar.entry_text);
+
+    // Ctrl+Alt is AltGr on Windows: the key that types stays the entry's
+    var ctrl_alt: enums.Mod = .lcontrol;
+    ctrl_alt.combine(.lalt);
+    try TestBar.keyTyping(.e, ctrl_alt, "€");
+    try std.testing.expectEqual(null, TestBar.reached);
+    try std.testing.expectEqualStrings("x€", TestBar.entry_text);
+    try dvui.testing.expectFocused("entry");
 }
 
 test "a menu that is no menu bar takes neither F10 nor a press of Alt, nor Alt with a key from outside" {
