@@ -278,6 +278,52 @@ pub fn dialogs() void {
             }
         }
     }
+
+    dvui.label(@src(), "\nSystem File Dialogs Without Blocking", .{}, .{});
+    {
+        var hbox = dvui.box(@src(), .{ .dir = .horizontal }, .{});
+        defer hbox.deinit();
+
+        const kinds = [_]struct { label: []const u8, kind: dvui.FileDialog.Kind }{
+            .{ .label = "Open File", .kind = .open_file },
+            .{ .label = "Open Files", .kind = .open_files },
+            .{ .label = "Open Folder", .kind = .open_folder },
+            .{ .label = "Save File", .kind = .save_file },
+        };
+        for (kinds, 0..) |k, i| {
+            const id = hbox.widget().extendId(@src(), i);
+            const waits = dvui.fileDialogWaiting(id);
+            if (dvui.button(@src(), k.label, .{}, .{ .id_extra = i }) and !waits) {
+                dvui.fileDialogShow(id, .{
+                    .kind = k.kind,
+                    .title = k.label,
+                    .filters = &.{
+                        .{ .name = "Images", .pattern = "png;jpg" },
+                        .{ .name = "All files", .pattern = "*" },
+                    },
+                    .name = "untitled.png",
+                });
+            }
+            if (dvui.fileDialogAnswer(id)) |answer_const| {
+                var answer = answer_const;
+                defer answer.deinit();
+                const lifo = dvui.currentWindow().lifo();
+                const msg = switch (answer.outcome) {
+                    .chosen => |paths| std.mem.join(lifo, "\n", paths) catch "",
+                    .cancelled => lifo.dupe(u8, "Cancelled") catch "",
+                    .failed => |f| std.fmt.allocPrint(lifo, "{t}: {s}", .{ f.reason, f.message }) catch "",
+                };
+                defer lifo.free(msg);
+                dvui.dialog(@src(), .{}, .{
+                    .id_extra = i,
+                    .modal = false,
+                    .title = k.label,
+                    .ok_label = "Done",
+                    .message = msg,
+                });
+            }
+        }
+    }
 }
 
 fn background_dialog(win: *dvui.Window, delay_ns: u64) void {

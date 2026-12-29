@@ -12,6 +12,25 @@ clipboard: ?[]const u8 = null,
 paste_requested: bool = false,
 /// How many times `raise` was called
 raises: u32 = 0,
+/// How many times `refresh` was called, from any thread
+refreshes: std.atomic.Value(u32) = .init(0),
+/// What `fileDialogShow` answers, from a thread of its own: no dialog is shown
+file_dialog_reply: FileDialogReply = .cancelled,
+/// The request `fileDialogShow` kept for `.keep`, for the test to finish
+file_dialog_kept: ?*dvui.FileDialog.Pending = null,
+/// How many times `fileDialogShow` was called
+file_dialogs_shown: u32 = 0,
+/// The thread that answers the last request, until `fileDialogJoin`
+file_dialog_thread: ?std.Thread = null,
+
+pub const FileDialogReply = union(enum) {
+    chosen: []const [*:0]const u8,
+    cancelled,
+    /// The system's message
+    failed: []const u8,
+    /// Kept in `file_dialog_kept`, unanswered
+    keep,
+};
 pub const kind: dvui.enums.Backend = .testing;
 
 pub const TestingBackend = @This();
@@ -32,6 +51,7 @@ pub fn init(opts: InitOptions) TestingBackend {
 }
 
 pub fn deinit(self: *TestingBackend) void {
+    self.fileDialogJoin();
     if (self.clipboard) |text| {
         self.allocator.free(text);
     }
@@ -184,10 +204,42 @@ pub fn prefersReducedMotion(_: *@This()) bool {
 /// thread.  Used to wake up the gui thread.  It only has effect if you
 /// are using waitTime() or some other method of waiting until a new
 /// event comes in.
-pub fn refresh(_: *TestingBackend) void {}
+pub fn refresh(self: *TestingBackend) void {
+    _ = self.refreshes.fetchAdd(1, .monotonic);
+}
 
 pub fn raise(self: *TestingBackend, _: *dvui.Window) void {
     self.raises += 1;
+}
+
+/// Answers with `file_dialog_reply` from another thread, as a system's dialog may.
+pub fn fileDialogShow(self: *TestingBackend, _: *dvui.Window, pending: *dvui.FileDialog.Pending) void {
+    self.file_dialogs_shown += 1;
+    const reply = self.file_dialog_reply;
+    if (reply == .keep) {
+        self.file_dialog_kept = pending;
+        return;
+    }
+    self.fileDialogJoin();
+    self.file_dialog_thread = std.Thread.spawn(.{}, fileDialogAnswer, .{ pending, reply }) catch blk: {
+        fileDialogAnswer(pending, reply);
+        break :blk null;
+    };
+}
+
+/// Waits for the thread of the last request to have answered.
+pub fn fileDialogJoin(self: *TestingBackend) void {
+    if (self.file_dialog_thread) |t| t.join();
+    self.file_dialog_thread = null;
+}
+
+fn fileDialogAnswer(pending: *dvui.FileDialog.Pending, reply: FileDialogReply) void {
+    pending.finish(switch (reply) {
+        .chosen => |paths| .{ .chosen = .{ .paths = paths } },
+        .cancelled => .cancelled,
+        .failed => |message| .{ .failed = .{ .reason = .system, .message = message } },
+        .keep => unreachable,
+    });
 }
 pub fn backend(self: *TestingBackend) dvui.Backend {
     return dvui.Backend.init(self);

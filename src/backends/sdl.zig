@@ -704,7 +704,13 @@ pub fn accessKitInitInBegin(self: *SDLBackend) !void {
 }
 
 /// Return true if interrupted by event
-pub fn waitEventTimeout(_: *SDLBackend, timeout_micros: u32) !bool {
+pub fn waitEventTimeout(_: *SDLBackend, requested_micros: u32) !bool {
+    // On Linux the portal answers a file dialog over D-Bus, which SDL reads only as it pumps its
+    // events, and a wait for the display's events does not end for it: while one waits, the
+    // wait is cut short so that its answer is read.
+    const dialog_waits = sdl3 and builtin.os.tag != .windows and !builtin.os.tag.isDarwin() and
+        file_dialogs_waiting.load(.monotonic) > 0;
+    const timeout_micros = if (dialog_waits) @min(requested_micros, 50 * std.time.us_per_ms) else requested_micros;
     if (timeout_micros == std.math.maxInt(u32)) {
         // wait no timeout
         _ = c.SDL_WaitEvent(null);
@@ -824,6 +830,61 @@ pub fn refresh(_: *SDLBackend) void {
         }
         toErr(if (ret < 0) ret else SDL_SUCCESS, "SDL_PushEvent in refresh") catch {};
     }
+}
+
+/// The file dialogs shown and not yet answered, of every window.
+var file_dialogs_waiting: std.atomic.Value(u32) = .init(0);
+
+/// SDL3's file dialog: the system's own, and on Linux the desktop's portal. SDL2 has none.
+pub fn fileDialogShow(self: *SDLBackend, _: *dvui.Window, pending: *dvui.FileDialog.Pending) void {
+    if (sdl3) {
+        self.fileDialogShowSdl3(pending);
+    } else {
+        pending.finish(.{ .failed = .{ .reason = .unsupported, .message = "SDL2 has no file dialog" } });
+    }
+}
+
+fn fileDialogShowSdl3(self: *SDLBackend, pending: *dvui.FileDialog.Pending) void {
+    const props = c.SDL_CreateProperties();
+    if (props == 0) {
+        pending.finish(.{ .failed = .{ .reason = .system, .message = std.mem.span(c.SDL_GetError()) } });
+        return;
+    }
+    // SDL reads the properties in the call, and the filters until it answers.
+    defer c.SDL_DestroyProperties(props);
+    _ = c.SDL_SetPointerProperty(props, c.SDL_PROP_FILE_DIALOG_WINDOW_POINTER, self.window);
+    if (pending.title) |t| _ = c.SDL_SetStringProperty(props, c.SDL_PROP_FILE_DIALOG_TITLE_STRING, t.ptr);
+    if (pending.accept_label) |t| _ = c.SDL_SetStringProperty(props, c.SDL_PROP_FILE_DIALOG_ACCEPT_STRING, t.ptr);
+    if (pending.cancel_label) |t| _ = c.SDL_SetStringProperty(props, c.SDL_PROP_FILE_DIALOG_CANCEL_STRING, t.ptr);
+    if (pending.location) |l| _ = c.SDL_SetStringProperty(props, c.SDL_PROP_FILE_DIALOG_LOCATION_STRING, l.ptr);
+    if (pending.filters.len > 0) {
+        comptime assert(@sizeOf(c.SDL_DialogFileFilter) == @sizeOf(dvui.FileDialog.CFilter));
+        comptime assert(@offsetOf(c.SDL_DialogFileFilter, "pattern") == @offsetOf(dvui.FileDialog.CFilter, "pattern"));
+        const filters: *const c.SDL_DialogFileFilter = @ptrCast(pending.filters.ptr);
+        _ = c.SDL_SetPointerProperty(props, c.SDL_PROP_FILE_DIALOG_FILTERS_POINTER, @constCast(filters));
+        _ = c.SDL_SetNumberProperty(props, c.SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER, @intCast(pending.filters.len));
+    }
+    _ = c.SDL_SetBooleanProperty(props, c.SDL_PROP_FILE_DIALOG_MANY_BOOLEAN, pending.kind == .open_files);
+    const dialog_type: c.SDL_FileDialogType = switch (pending.kind) {
+        .open_file, .open_files => c.SDL_FILEDIALOG_OPENFILE,
+        .open_folder => c.SDL_FILEDIALOG_OPENFOLDER,
+        .save_file => c.SDL_FILEDIALOG_SAVEFILE,
+    };
+    _ = file_dialogs_waiting.fetchAdd(1, .monotonic);
+    c.SDL_ShowFileDialogWithProperties(dialog_type, fileDialogAnswered, pending, props);
+}
+
+/// Called by SDL once for each dialog, on the thread the system answers on.
+fn fileDialogAnswered(userdata: ?*anyopaque, filelist: [*c]const [*c]const u8, filter: c_int) callconv(.c) void {
+    _ = file_dialogs_waiting.fetchSub(1, .monotonic);
+    const pending: *dvui.FileDialog.Pending = @ptrCast(@alignCast(userdata));
+    if (filelist == null) {
+        pending.finish(.{ .failed = .{ .reason = .system, .message = std.mem.span(c.SDL_GetError()) } });
+        return;
+    }
+    const list: [*:null]const ?[*:0]const u8 = @ptrCast(filelist);
+    const paths: []const [*:0]const u8 = @ptrCast(std.mem.span(list));
+    pending.finish(.{ .chosen = .{ .paths = paths, .filter = if (filter < 0) null else @intCast(filter) } });
 }
 
 pub fn addAllEvents(self: *SDLBackend, win: *dvui.Window) !void {
