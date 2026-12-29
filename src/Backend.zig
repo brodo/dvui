@@ -356,6 +356,23 @@ pub fn raise(self: Backend, window: *dvui.Window) void {
     }
 }
 
+/// Whether the backend shows the system's file dialogs without blocking — see `fileDialogShow`.
+/// Optional: a backend that cannot simply lacks the decl, and `dvui.fileDialogShow` answers
+/// `.unsupported`.
+pub const support_file_dialog = @hasDecl(Implementation, "fileDialogShow");
+
+/// Show the system's dialog `pending` asks for, modal to `window` where the system allows, and
+/// return at once. Called from the gui thread in a frame. The backend calls `pending.finish`
+/// once, from any thread, when the person answers or the system fails, and reads `pending`
+/// until then.
+pub fn fileDialogShow(self: Backend, window: *dvui.Window, pending: *dvui.FileDialog.Pending) void {
+    if (comptime support_file_dialog) {
+        self.impl.fileDialogShow(window, pending);
+    } else {
+        pending.finish(.{ .failed = .{ .reason = .unsupported } });
+    }
+}
+
 // We need a comptime support flag per Backend, and the argument type is not obvious at call site so
 // check expectation while we are at it.
 pub const support_child_os_wins = if (@hasDecl(Implementation, "initWindowSecondary"))

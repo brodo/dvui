@@ -344,6 +344,33 @@ pub const dialogNativeFileOpenMultiple = native_dialogs.Native.openMultiple;
 pub const dialogNativeFileSave = native_dialogs.Native.save;
 pub const dialogNativeFolderSelect = native_dialogs.Native.folderSelect;
 
+pub const FileDialog = @import("FileDialog.zig");
+
+/// Ask for the system's dialog to open a file, files or a folder, or to choose where to save,
+/// modal to the current window where the system allows, and return at once. Its answer is
+/// taken with `fileDialogAnswer(id)` in a later frame, which `refresh` wakes. A request with
+/// the id of one that waits is refused. See `FileDialog`.
+///
+/// Only valid between `Window.begin` and `Window.end`.
+pub fn fileDialogShow(id: Id, request: FileDialog.Request) void {
+    FileDialog.show(currentWindow(), id, request);
+}
+
+/// The answer to the request made with `id`, once it came: taken once, after which the caller
+/// owns it and frees it with `Answer.deinit`. Null while the request waits, and after.
+///
+/// Only valid between `Window.begin` and `Window.end`.
+pub fn fileDialogAnswer(id: Id) ?FileDialog.Answer {
+    return FileDialog.take(currentWindow(), id);
+}
+
+/// Whether the request made with `id` waits for its answer.
+///
+/// Only valid between `Window.begin` and `Window.end`.
+pub fn fileDialogWaiting(id: Id) bool {
+    return FileDialog.waiting(currentWindow(), id);
+}
+
 pub const useLibc = @import("default_options").libc;
 pub const useFreeType = @import("default_options").freetype;
 pub const useTinyFileDialogs = @import("default_options").tiny_file_dialogs;

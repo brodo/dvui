@@ -484,6 +484,12 @@ pub fn buildBackend(
             dvui_opts.addChecks(dvui_testing, "dvui_testing");
             if (test_dvui_and_app) {
                 dvui_opts.addTests(dvui_testing, "dvui_testing");
+            } else if (dvui_opts.test_filters.len == 0) {
+                // The file dialogs are tested where the testing backend answers them: no other
+                // backend may show a system's dialog in a test.
+                var file_dialog_opts = dvui_opts;
+                file_dialog_opts.test_filters = &.{"FileDialog"};
+                file_dialog_opts.addTests(dvui_testing, "dvui_testing-file-dialog");
             }
 
             linkBackend(dvui_testing, testing_mod);

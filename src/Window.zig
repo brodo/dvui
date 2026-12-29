@@ -171,6 +171,9 @@ dialogs: dvui.Dialogs = .{},
 /// A toast is a dialog that will be displayed is a special
 /// positioned floating window at the end of the frame
 toasts: dvui.Dialogs = .{},
+/// The answers of the system's file dialogs, made on the first `dvui.fileDialogShow`.
+/// Uses `gpa` allocator, which must be thread-safe.
+file_dialogs: ?*dvui.FileDialog.Inbox = null,
 /// Uses `gpa` allocator
 keybinds: std.StringHashMapUnmanaged(dvui.enums.Keybind) = .empty,
 
@@ -680,6 +683,7 @@ pub fn deinit(self: *Self) void {
 
     self.dialogs.deinit(self.gpa);
     self.toasts.deinit(self.gpa);
+    if (self.file_dialogs) |inbox| inbox.windowGone();
 
     var child_win_it = self.child_os_wins.iterator();
     while (child_win_it.next()) |remaining_win| {
