@@ -1276,8 +1276,9 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
             if (self.history == null and (e.evt.key.matchBind("undo") or e.evt.key.matchBind("redo")))
                 break :blk;
 
-            // the keys of a menu bar, `dvui.menuBar`, are for what holds the entry
-            if (forMenuBar(e)) break :blk;
+            // the keys of a menu bar, `dvui.menuBar`, and those that type no
+            // text are for what holds the entry
+            if (forMenuBar(e) or typesNoText(e.evt.key.code)) break :blk;
 
             switch (e.evt.key.code) {
                 .escape => {}, // used to exit a popup
@@ -1315,6 +1316,21 @@ fn forMenuBar(e: *const Event) bool {
         return i + 1 >= evts.len or evts[i + 1].evt != .text;
     }
     return true;
+}
+
+/// Whether `code` is a key that types no text with any modifier in any layout,
+/// and moves nothing in a text: the function keys, the Menu key, which opens a
+/// context menu, Print Screen, Pause, and the lock keys.  The entry leaves
+/// those it binds nothing to to what holds it, so a window's binding of a
+/// function key works while an entry has the focus.  A modifier pressed alone
+/// is none: it begins a chord the entry may take.
+fn typesNoText(code: dvui.enums.Key) bool {
+    return switch (code) {
+        .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12, .f13 => true,
+        .f14, .f15, .f16, .f17, .f18, .f19, .f20, .f21, .f22, .f23, .f24, .f25 => true,
+        .menu, .print, .pause, .scroll_lock, .num_lock, .caps_lock => true,
+        else => false,
+    };
 }
 
 /// The start of the paragraph before `at`: of the paragraph `at` is in, or
