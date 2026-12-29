@@ -37,7 +37,14 @@ pub fn init(self: *ReorderWidget, src: std.builtin.SourceLocation, init_opts: In
     };
 
     if (self.drag_button) |b| {
-        if (self.drag_point != null and dvui.currentWindow().dragging.slot(b).state != .dragging) {
+        if (self.drag_point != null and dvui.dragCancelled(.{ .button = b }) != null) {
+            // the drag was cancelled: the reorderable goes back to its place
+            // and nothing is dropped
+            self.id_reorderable = null;
+            self.drag_point = null;
+            self.drag_button = null;
+            dvui.refresh(null, @src(), wd.id);
+        } else if (self.drag_point != null and dvui.currentWindow().dragging.slot(b).state != .dragging) {
             self.drag_ending = true;
             dvui.captureMouse(null, 0);
         }
@@ -432,4 +439,132 @@ pub fn reorderSlice(comptime T: type, slice: []T, removed_idx: usize, insert_bef
 
 test {
     @import("std").testing.refAllDecls(@This());
+}
+
+/// A list of three rows, each with a handle tagged "handle0".., that a drag
+/// reorders, and what the frames saw.
+const EscapeList = struct {
+    var items: [3]u8 = .{ 'a', 'b', 'c' };
+    var drag_name: ?[]const u8 = null;
+    var cancels: usize = 0;
+    var escapes_unhandled: usize = 0;
+    var removed_seen = false;
+    var dropped_seen = false;
+    const tags = [_][]const u8{ "handle0", "handle1", "handle2" };
+
+    fn reset(name: ?[]const u8) void {
+        items = .{ 'a', 'b', 'c' };
+        drag_name = name;
+        cancels = 0;
+        escapes_unhandled = 0;
+        removed_seen = false;
+        dropped_seen = false;
+    }
+
+    fn frame() !dvui.App.Result {
+        if (dvui.dragCancelled(.{}) != null) cancels += 1;
+        for (dvui.events()) |e| {
+            if (e.evt == .key and e.evt.key.code == .escape and !e.handled) escapes_unhandled += 1;
+        }
+
+        var removed: ?usize = null;
+        var insert: ?usize = null;
+        {
+            var reorder = dvui.reorder(@src(), .{ .drag_name = drag_name }, .{ .expand = .both });
+            defer reorder.deinit();
+            var vbox = dvui.box(@src(), .{}, .{ .expand = .both });
+            defer vbox.deinit();
+
+            for (items, 0..) |item, i| {
+                var r = reorder.reorderable(@src(), .{}, .{ .id_extra = i, .expand = .horizontal });
+                defer r.deinit();
+                if (r.removed()) {
+                    removed = i;
+                } else if (r.insertBefore()) {
+                    insert = i;
+                }
+                var hbox = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal });
+                defer hbox.deinit();
+                dvui.label(@src(), "{c}", .{item}, .{});
+                _ = draggable(@src(), .{ .reorderable = r }, .{ .tag = tags[i], .min_size_content = .all(22) });
+            }
+            if (reorder.finalSlot()) insert = items.len;
+        }
+
+        if (removed != null) removed_seen = true;
+        if (insert != null) dropped_seen = true;
+        if (removed) |ri| if (insert) |ibi| reorderSlice(u8, &items, ri, ibi);
+        return .ok;
+    }
+
+    /// Press the first row's handle, drag it over the last row, and press
+    /// Escape there if `escape`, then release.
+    fn dragFirstOntoLast(escape: bool) !void {
+        const cw = dvui.currentWindow();
+        try dvui.testing.settle(frame);
+        const from = dvui.tagGet("handle0").?.rect.center();
+        const to = dvui.tagGet("handle2").?.rect.center();
+
+        _ = try cw.addEventMouseMotion(.{ .pt = from });
+        _ = try cw.addEventMouseButton(.left, .press);
+        _ = try dvui.testing.step(frame);
+        _ = try cw.addEventMouseMotion(.{ .pt = from.plus(.{ .y = 10 }) });
+        _ = try dvui.testing.step(frame);
+        _ = try cw.addEventMouseMotion(.{ .pt = to });
+        _ = try dvui.testing.step(frame);
+        try std.testing.expect(cw.dragging.any());
+
+        if (escape) {
+            try dvui.testing.pressKey(.escape, .none);
+            _ = try dvui.testing.step(frame);
+            try std.testing.expect(!cw.dragging.any());
+            _ = try dvui.testing.step(frame);
+        }
+
+        _ = try cw.addEventMouseButton(.left, .release);
+        try dvui.testing.settle(frame);
+    }
+};
+
+test "a drag of a row dropped on the last row moves it there" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    EscapeList.reset(null);
+
+    try EscapeList.dragFirstOntoLast(false);
+
+    try std.testing.expect(EscapeList.dropped_seen);
+    try std.testing.expect(!std.mem.eql(u8, "abc", &EscapeList.items));
+    try std.testing.expectEqual(0, EscapeList.cancels);
+}
+
+test "Escape during a drag of a row puts it back, drops nothing, and is taken" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    for ([_]?[]const u8{ null, "escape-list" }) |name| {
+        EscapeList.reset(name);
+        try EscapeList.dragFirstOntoLast(true);
+
+        try std.testing.expectEqualStrings("abc", &EscapeList.items);
+        try std.testing.expect(!EscapeList.removed_seen);
+        try std.testing.expect(!EscapeList.dropped_seen);
+        try std.testing.expectEqual(1, EscapeList.cancels);
+        try std.testing.expectEqual(0, EscapeList.escapes_unhandled);
+        // no row floats: each handle is drawn in the list again
+        try dvui.testing.expectVisible("handle0");
+    }
+}
+
+test "Escape with no drag reaches the widgets" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    EscapeList.reset(null);
+
+    try dvui.testing.settle(EscapeList.frame);
+    try dvui.testing.pressKey(.escape, .none);
+    _ = try dvui.testing.step(EscapeList.frame);
+
+    try std.testing.expectEqual(2, EscapeList.escapes_unhandled);
+    try std.testing.expectEqual(0, EscapeList.cancels);
 }

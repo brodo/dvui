@@ -1,6 +1,12 @@
 fingers: [dvui.enums.Button.FINGERS]Finger = @splat(.{}),
 /// Use this cursor from when a drag starts to when it ends.
 cursor: ?dvui.enums.Cursor = null,
+/// Whether a press of Escape ends every drag that runs as cancelled, as
+/// `Window.dragCancel` does, and is taken: no widget sees the key, its
+/// repeats or its release.  A drag Escape can't end is a fault on every
+/// platform, so this is the default; a program that gives Escape a meaning
+/// of its own during a drag sets it to false.
+escape_cancels: bool = true,
 
 const Dragging = @This();
 
@@ -19,6 +25,40 @@ pub const Finger = struct {
     size: Size.Physical = .{},
     /// Used for cross-widget dragging.  See `matchName`.
     name: ?[]const u8 = null,
+    /// Where the drag was pressed: the point given to `preStart` or `start`.
+    origin: Point.Physical = .{},
+    /// The drag was cancelled with its button held: the button's release is
+    /// taken, so that it drops nothing and clicks nothing.
+    release_taken: bool = false,
+    /// The cancel of this finger's drag, for the frame that handles the
+    /// events it came with.  See `cancelled`.
+    cancel: ?Cancelled = null,
+};
+
+/// A drag ended by `Window.dragCancel` or by Escape, rather than by a release.
+///
+/// A widget that moved something during the drag puts it back where it was
+/// at `origin`: a divider its place, a scroll thumb its offset; one that
+/// would drop on the release drops nothing.
+pub const Cancelled = struct {
+    button: dvui.enums.Button,
+    /// The name given to `preStart` or `start`, or set for a cross-widget drag.
+    name: ?[]const u8,
+    /// The widget that had the capture of the drag's pointer.
+    capture: ?dvui.Id,
+    /// Where the drag was pressed.
+    origin: Point.Physical,
+};
+
+/// Which cancel `cancelled` asks for: each that is given must match.
+pub const CancelledOptions = struct {
+    /// Matches the drag of this button's pointer: the mouse, whatever its
+    /// button, or this touch.
+    button: ?dvui.enums.Button = null,
+    /// Matches the drag of this name.
+    name: ?[]const u8 = null,
+    /// Matches the drag whose pointer this widget had captured.
+    id: ?dvui.Id = null,
 };
 
 pub const State = enum {
@@ -64,6 +104,8 @@ pub fn preStart(self: *Dragging, button: dvui.enums.Button, p: Point.Physical, o
     self.fingers[f].state = .prestart;
     self.fingers[f].button = button;
     self.fingers[f].pt = p;
+    self.fingers[f].origin = p;
+    self.fingers[f].release_taken = false;
     self.fingers[f].offset = options.offset;
     self.fingers[f].size = options.size;
     self.fingers[f].name = options.name;
@@ -85,6 +127,8 @@ pub fn start(self: *Dragging, button: dvui.enums.Button, p: Point.Physical, opti
     self.fingers[f].state = .dragging;
     self.fingers[f].button = button;
     self.fingers[f].pt = p;
+    self.fingers[f].origin = p;
+    self.fingers[f].release_taken = false;
     self.fingers[f].offset = options.offset;
     self.fingers[f].size = options.size;
     self.fingers[f].name = options.name;
@@ -172,6 +216,57 @@ pub fn end(self: *Dragging, button: dvui.enums.Button) void {
     const f = button.finger();
     self.fingers[f].state = .none;
     self.fingers[f].name = null;
+}
+
+/// End the drag of `button`'s pointer as cancelled, if one runs, and say so:
+/// `cancelled` gives it until the frame's end, and the button's release is
+/// taken.  `capture` is the widget that had the capture of the pointer.  A
+/// press that has not moved far enough to be a drag (`preStart`) is left.
+///
+/// Use `Window.dragCancel`, which also releases the capture.
+pub fn cancel(self: *Dragging, button: dvui.enums.Button, capture: ?dvui.Id) bool {
+    const f = &self.fingers[button.finger()];
+    if (f.state != .dragging) return false;
+    f.cancel = .{ .button = f.button, .name = f.name, .capture = capture, .origin = f.origin };
+    f.state = .none;
+    f.name = null;
+    f.release_taken = true;
+    return true;
+}
+
+/// Whether any finger's drag runs, past `preStart`.
+pub fn any(self: *const Dragging) bool {
+    for (self.fingers) |f| {
+        if (f.state == .dragging) return true;
+    }
+    return false;
+}
+
+/// The drag that was cancelled in this frame, by `Window.dragCancel` or by
+/// Escape, that matches `opts`, or null.  A widget that moved something
+/// during its drag calls it each frame, and puts it back where it was.
+pub fn cancelled(self: *const Dragging, opts: CancelledOptions) ?Cancelled {
+    for (self.fingers, 0..) |f, i| {
+        const c = f.cancel orelse continue;
+        if (opts.button) |b| if (b.finger() != i) continue;
+        if (opts.id) |id| if (c.capture != id) continue;
+        if (opts.name) |n| if (c.name == null or !std.mem.eql(u8, n, c.name.?)) continue;
+        return c;
+    }
+    return null;
+}
+
+/// Whether the release of `button` is that of a drag that was cancelled, and
+/// clear it.  `Window` takes such a release.
+pub fn takeRelease(self: *Dragging, button: dvui.enums.Button) bool {
+    const f = &self.fingers[button.finger()];
+    defer f.release_taken = false;
+    return f.release_taken;
+}
+
+/// Forget the cancels of this frame.  `Window.end` calls it.
+pub fn frameEnd(self: *Dragging) void {
+    for (&self.fingers) |*f| f.cancel = null;
 }
 
 pub fn slot(self: *Dragging, button: dvui.enums.Button) *Finger {

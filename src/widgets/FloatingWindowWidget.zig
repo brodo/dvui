@@ -183,6 +183,14 @@ pub fn init(self: *FloatingWindowWidget, src: std.builtin.SourceLocation, init_o
         self.wd.rect = ior.*;
     }
 
+    // read each frame, so that it is kept while a drag runs
+    const drag_rect = dvui.dataGet(null, self.wd.id, "_drag_rect", Rect);
+    if (dvui.dragCancelled(.{ .id = self.wd.id }) != null) {
+        // a move or a resize by a drag was cancelled: the window goes back
+        if (drag_rect) |r| self.wd.rect = r;
+        dvui.refresh(null, @src(), self.wd.id);
+    }
+
     if (dvui.firstFrame(self.wd.id)) {
         // Options.rect only affects initial position/size
         if (opts.rect) |r| {
@@ -513,6 +521,7 @@ pub fn processEventsBefore(self: *FloatingWindowWidget) void {
                     // capture and start drag
                     dvui.captureMouse(self.data(), e.num);
                     self.drag_part = .bottom_right;
+                    dvui.dataSet(null, self.data().id, "_drag_rect", self.data().rect);
                     dvui.dragStart(me.button, me.p, .{ .cursor = .arrow_nw_se, .offset = .diff(rs.r.bottomRight(), me.p) });
                     e.handle(@src(), self.data());
                     continue;
@@ -585,6 +594,8 @@ pub fn processEventsAfter(self: *FloatingWindowWidget) void {
                             // capture and start drag
                             dvui.captureMouse(self.data(), e.num);
                             self.drag_part = dp;
+                            // where a cancel of the drag puts the window back
+                            dvui.dataSet(null, self.data().id, "_drag_rect", self.data().rect);
                             dvui.dragPreStart(e.evt.mouse.button, e.evt.mouse.p, .{ .cursor = self.drag_part.?.cursor() });
                         }
                     },

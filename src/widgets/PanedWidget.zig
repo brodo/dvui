@@ -99,6 +99,14 @@ pub fn init(self: *PanedWidget, src: std.builtin.SourceLocation, init_options: I
         },
     };
 
+    // read each frame, so that it is kept while the drag runs
+    const drag_ratio = dvui.dataGet(null, wd.id, "_drag_split_ratio", f32);
+    if (dvui.dragCancelled(.{ .id = wd.id }) != null) {
+        // the drag of the divider was cancelled: it goes back where it began
+        if (drag_ratio) |ratio| self.split_ratio.* = ratio;
+        dvui.refresh(null, @src(), wd.id);
+    }
+
     if (self.init_opts.autofit_first != null) {
         // autofit on the second frame, after we know the full widget size
         if (dvui.firstFrame(wd.id)) {
@@ -428,6 +436,8 @@ pub fn processEvent(self: *PanedWidget, e: *Event) void {
                 // capture and start drag
                 dvui.captureMouse(self.data(), e.num);
                 dvui.dragPreStart(e.evt.mouse.button, e.evt.mouse.p, .{ .cursor = cursor });
+                // where a cancel of the drag puts the divider back
+                dvui.dataSet(null, self.data().id, "_drag_split_ratio", self.split_ratio.*);
             } else if (e.evt.mouse.action == .release and e.evt.mouse.button.pointer() and dvui.captured(self.data().id)) {
                 e.handle(@src(), self.data());
                 // stop possible drag and capture
@@ -470,4 +480,49 @@ pub fn deinit(self: *PanedWidget) void {
 
 test {
     @import("std").testing.refAllDecls(@This());
+}
+
+test "Escape during a drag of the divider puts it back where the drag began" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    const fns = struct {
+        var ratio: f32 = 0.5;
+        var handle: dvui.Point.Physical = .{};
+
+        fn frame() !dvui.App.Result {
+            var paned = dvui.paned(@src(), .{ .direction = .horizontal, .collapsed_size = 0, .split_ratio = &ratio }, .{ .expand = .both });
+            defer paned.deinit();
+            const rs = paned.data().contentRectScale();
+            handle = .{
+                .x = rs.r.x + (rs.r.w - paned.handleGap() * rs.s) * ratio + paned.handleSize() * rs.s,
+                .y = rs.r.y + rs.r.h / 2,
+            };
+            if (paned.showFirst()) dvui.label(@src(), "first", .{}, .{});
+            if (paned.showSecond()) dvui.label(@src(), "second", .{}, .{});
+            return .ok;
+        }
+    };
+
+    try dvui.testing.settle(fns.frame);
+    const cw = dvui.currentWindow();
+    const start = fns.handle;
+
+    _ = try cw.addEventMouseMotion(.{ .pt = start });
+    _ = try cw.addEventMouseButton(.left, .press);
+    _ = try dvui.testing.step(fns.frame);
+    _ = try cw.addEventMouseMotion(.{ .pt = start.plus(.{ .x = 100 }) });
+    _ = try dvui.testing.step(fns.frame);
+    try std.testing.expect(fns.ratio > 0.55);
+
+    try dvui.testing.pressKey(.escape, .none);
+    _ = try dvui.testing.step(fns.frame);
+    try std.testing.expectEqual(0.5, fns.ratio);
+
+    // the motion and the release that follow move nothing
+    _ = try cw.addEventMouseMotion(.{ .pt = start.plus(.{ .x = 150 }) });
+    _ = try dvui.testing.step(fns.frame);
+    _ = try cw.addEventMouseButton(.left, .release);
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqual(0.5, fns.ratio);
 }
