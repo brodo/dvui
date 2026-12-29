@@ -120,6 +120,9 @@ focus_by_keyboard: bool = false,
 /// Whether the last input added was a key (down or repeat, not a modifier
 /// alone) and not a press of a pointer.
 input_by_keyboard: bool = false,
+/// Whether the press of Escape held now cancelled a drag, so that its
+/// repeats and its release are taken too.
+escape_taken: bool = false,
 
 /// Uses `gpa` allocator
 min_sizes: dvui.TrackingAutoHashMap(Id, Size, .put_only, void) = .empty,
@@ -762,6 +765,25 @@ pub fn captureId(self: *const Self, b: dvui.enums.Button) ?Id {
     return if (self.captures[b.finger()]) |cap| cap.id else null;
 }
 
+/// End the drag of `button`'s pointer as cancelled, if one runs, and release
+/// that pointer's capture.  Returns whether a drag was cancelled.
+///
+/// Until this frame's `end`, `dvui.dragCancelled` gives the cancel, so that
+/// the widget of the drag puts back what it moved; the button's release is
+/// taken (added handled), so that it drops nothing and clicks nothing.  A
+/// press of Escape calls it for every drag (`Dragging.escape_cancels`).
+///
+/// This can be called outside begin/end, as events are added.
+pub fn dragCancel(self: *Self, button: dvui.enums.Button) bool {
+    const f = button.finger();
+    const capture = if (self.captures[f]) |cap| cap.id else null;
+    if (!self.dragging.cancel(button, capture)) return false;
+    self.captures[f] = null;
+    self.captureEvents(self.event_num, null, button);
+    if (dvui.debug.logEvents(null)) log.debug("Drag cancelled {s}", .{@tagName(button)});
+    return true;
+}
+
 // Only for mouse/touch events of the given button
 pub fn captureEvents(self: *Self, event_num: u16, widgetId: ?Id, button: dvui.enums.Button) void {
     for (self.events.items) |*e| {
@@ -796,12 +818,29 @@ pub fn addEventKey(self: *Self, event: Event.Key) std.mem.Allocator.Error!bool {
 
     self.positionMouseEventRemove();
 
+    // Escape ends the drags that run, and is taken with its repeats and its
+    // release, so that no widget acts on it (a dialog closes on it).
+    var taken = false;
+    if (event.code == .escape) {
+        if (event.action == .down) {
+            self.escape_taken = self.dragging.escape_cancels and self.dragging.any();
+            if (self.escape_taken) {
+                for (self.dragging.fingers) |f| {
+                    if (f.state == .dragging) _ = self.dragCancel(f.button);
+                }
+            }
+        }
+        taken = self.escape_taken;
+        if (event.action == .up) self.escape_taken = false;
+    }
+
     self.modifiers = event.mod;
-    if (event.action != .up and !event.code.isModifier()) self.input_by_keyboard = true;
+    if (!taken and event.action != .up and !event.code.isModifier()) self.input_by_keyboard = true;
 
     self.event_num += 1;
     try self.events.append(self.arena(), Event{
         .num = self.event_num,
+        .handled = taken,
         .evt = .{ .key = event },
         .target_widgetId = if (self.subwindows.focused()) |sw| sw.focused_widget_id else null,
     });
@@ -1069,9 +1108,17 @@ pub fn addEventPointer(self: *Self, opts: AddEventPointerOptions) std.mem.Alloca
 
     const clicks = self.clickCount(opts.action, bb, self.mouse_pt, opts.clicks);
 
+    // the release of a button whose drag was cancelled drops nothing and
+    // clicks nothing; a press forgets a release that never came
+    var taken = false;
+    if (opts.action == .release or opts.action == .press) {
+        taken = self.dragging.takeRelease(bb) and opts.action == .release;
+    }
+
     self.event_num += 1;
     try self.events.append(self.arena(), Event{
         .num = self.event_num,
+        .handled = taken,
         .target_widgetId = target_id,
         .evt = .{
             .mouse = .{
@@ -2046,6 +2093,9 @@ pub fn end(self: *Self, opts: endOptions) !?u32 {
     // Do this here so subwindows that didn't show are gone for events.
     // Prevent mouse event being tagged with a menu that went away this frame.
     self.subwindows.reset();
+
+    // the cancels of drags are told for the frame of the events they came with
+    self.dragging.frameEnd();
 
     try self.initEvents();
 

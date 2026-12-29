@@ -45,6 +45,14 @@ pub fn init(self: *ScrollBarWidget, src: std.builtin.SourceLocation, init_opts: 
     self.data().register();
     self.data().borderAndBackground(.{});
 
+    // read each frame, so that it is kept while the drag runs
+    const drag_offset = dvui.dataGet(null, self.data().id, "_drag_offset", f32);
+    if (dvui.dragCancelled(.{ .id = self.data().id }) != null) {
+        // the drag of the thumb was cancelled: it goes back where it began
+        if (drag_offset) |off| self.si.scrollToOffset(self.dir, off);
+        dvui.refresh(null, @src(), self.data().id);
+    }
+
     self.grabRect = self.data().contentRect();
     switch (self.dir) {
         .vertical => {
@@ -123,6 +131,8 @@ pub fn processEvents(self: *ScrollBarWidget, grabrs: Rect.Physical) void {
                             if (grabrs.contains(me.p)) {
                                 // capture and start drag
                                 dvui.captureMouse(self.data(), e.num);
+                                // where a cancel of the drag puts the thumb back
+                                dvui.dataSet(null, self.data().id, "_drag_offset", self.si.offset(self.dir));
                                 switch (self.dir) {
                                     .vertical => dvui.dragPreStart(me.button, me.p, .{ .cursor = .arrow, .offset = .{ .y = me.p.y - (grabrs.y + grabrs.h / 2) } }),
                                     .horizontal => dvui.dragPreStart(me.button, me.p, .{ .cursor = .arrow, .offset = .{ .x = me.p.x - (grabrs.x + grabrs.w / 2) } }),
@@ -237,4 +247,46 @@ pub fn deinit(self: *ScrollBarWidget) void {
 
 test {
     @import("std").testing.refAllDecls(@This());
+}
+
+test "Escape during a drag of the thumb scrolls back where the drag began" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    const fns = struct {
+        var si: ScrollInfo = .{ .virtual_size = .{ .w = 100, .h = 1600 }, .viewport = .{ .w = 100, .h = 400 } };
+        var thumb: dvui.Point.Physical = .{};
+
+        fn frame() !dvui.App.Result {
+            var bar: ScrollBarWidget = undefined;
+            bar.init(@src(), .{ .scroll_info = &si }, .{ .expand = .vertical, .min_size_content = .{ .w = 10 } });
+            const g = bar.grab();
+            thumb = g.rect.center();
+            g.draw();
+            bar.deinit();
+            return .ok;
+        }
+    };
+
+    try dvui.testing.settle(fns.frame);
+    const cw = dvui.currentWindow();
+    const start = fns.thumb;
+
+    _ = try cw.addEventMouseMotion(.{ .pt = start });
+    _ = try cw.addEventMouseButton(.left, .press);
+    _ = try dvui.testing.step(fns.frame);
+    _ = try cw.addEventMouseMotion(.{ .pt = start.plus(.{ .y = 200 }) });
+    _ = try dvui.testing.step(fns.frame);
+    _ = try dvui.testing.step(fns.frame);
+    try std.testing.expect(fns.si.viewport.y > 0);
+
+    try dvui.testing.pressKey(.escape, .none);
+    _ = try dvui.testing.step(fns.frame);
+    try std.testing.expectEqual(0, fns.si.viewport.y);
+
+    _ = try cw.addEventMouseMotion(.{ .pt = start.plus(.{ .y = 300 }) });
+    _ = try dvui.testing.step(fns.frame);
+    _ = try cw.addEventMouseButton(.left, .release);
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqual(0, fns.si.viewport.y);
 }

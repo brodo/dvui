@@ -40,7 +40,15 @@ pub fn init(self: *TreeWidget, src: std.builtin.SourceLocation, init_opts: InitO
     self.drag_point = dvui.dataGet(null, self.wd.id, "_drag_point", dvui.Point.Physical) orelse null;
     self.drag_button = dvui.dataGet(null, self.wd.id, "_drag_button", dvui.enums.Button) orelse null;
     self.branch_size = dvui.dataGet(null, self.wd.id, "_branch_size", dvui.Size) orelse dvui.Size{};
-    if (init_opts.drag_name) |dn| {
+    const cancelled = if (self.drag_button) |b| dvui.dragCancelled(.{ .button = b }) != null else false;
+    if (self.drag_point != null and cancelled) {
+        // the drag was cancelled: the branch goes back to its place and
+        // nothing is dropped
+        self.id_branch = null;
+        self.drag_point = null;
+        self.drag_button = null;
+        dvui.refresh(null, @src(), self.wd.id);
+    } else if (init_opts.drag_name) |dn| {
         if (self.drag_point != null and !dvui.dragName(dn)) {
             self.drag_ending = true;
         }

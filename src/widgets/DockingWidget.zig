@@ -871,6 +871,65 @@ test "dockspace drag: dropping directly onto another leaf's tab (not just its co
     try std.testing.expectEqual(fns.layout.root, b_leaf);
 }
 
+test "dockspace drag: Escape before the release onto another leaf's tab drops nothing" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    const fns = struct {
+        var layout: Layout.DockLayout = undefined;
+        var inited = false;
+        var cancelled = false;
+
+        fn frame() !dvui.App.Result {
+            if (!inited) {
+                layout = try Layout.DockLayout.initSingleLeaf(std.testing.allocator, "a");
+                try layout.splitLeaf(layout.root, .right, "b");
+                inited = true;
+            }
+            if (dvui.dragCancelled(.{ .name = "dvui_dock" }) != null) cancelled = true;
+
+            var dock = dvui.dockspace(@src(), .{ .layout = &layout, .panelInfo = testPanelInfo }, .{ .expand = .both });
+            defer dock.deinit();
+            while (dock.panel()) |p| {
+                defer p.end();
+                dvui.label(@src(), "content:{s}", .{p.id}, .{});
+            }
+
+            return .ok;
+        }
+    };
+    defer fns.layout.deinit();
+
+    try dvui.testing.settle(fns.frame);
+
+    const cw = dvui.currentWindow();
+    const a_center = tabPressPoint();
+    const b_tab = dvui.tagGet("b").?.rect.center();
+    const a_leaf = fns.layout.findPanel("a").?;
+    const b_leaf = fns.layout.findPanel("b").?;
+
+    _ = try cw.addEventMouseMotion(.{ .pt = a_center });
+    _ = try cw.addEventMouseButton(.left, .press);
+    _ = try dvui.testing.step(fns.frame);
+
+    _ = try cw.addEventMouseMotion(.{ .pt = b_tab });
+    _ = try dvui.testing.step(fns.frame);
+    try std.testing.expect(dvui.dragName("dvui_dock"));
+
+    try dvui.testing.pressKey(.escape, .none);
+    _ = try dvui.testing.step(fns.frame);
+    try std.testing.expect(fns.cancelled);
+    try std.testing.expect(!dvui.dragName("dvui_dock"));
+
+    _ = try cw.addEventMouseButton(.left, .release);
+    try dvui.testing.settle(fns.frame);
+
+    try std.testing.expectEqual(a_leaf, fns.layout.findPanel("a").?);
+    try std.testing.expectEqual(b_leaf, fns.layout.findPanel("b").?);
+    try std.testing.expectEqual(@as(usize, 1), fns.layout.nodes.items[b_leaf].leaf.tabs.items.len);
+    try std.testing.expectEqual(@as(usize, 1), fns.layout.nodes.items[a_leaf].leaf.tabs.items.len);
+}
+
 test "dockspace drag: press+motion+release onto another leaf's center adds a new tab there" {
     var t = try dvui.testing.init(.{});
     defer t.deinit();

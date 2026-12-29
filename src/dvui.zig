@@ -292,6 +292,22 @@ pub fn dragName(name: ?[]const u8) bool {
 pub fn dragEnd(b: dvui.enums.Button) void {
     currentWindow().dragging.end(b);
 }
+/// End the drag of `b`'s pointer as cancelled, as Escape does.  See
+/// `Window.dragCancel`.
+///
+/// Only valid between `Window.begin`and `Window.end`.
+pub fn dragCancel(b: dvui.enums.Button) bool {
+    return currentWindow().dragCancel(b);
+}
+/// The drag cancelled in this frame, by Escape or by `dragCancel`, that
+/// matches `opts`, or null.  A widget that moved something during its drag
+/// puts it back where it was; one that would drop on the release drops
+/// nothing, and the release does not come.  See `Dragging.cancelled`.
+///
+/// Only valid between `Window.begin`and `Window.end`.
+pub fn dragCancelled(opts: Dragging.CancelledOptions) ?Dragging.Cancelled {
+    return currentWindow().dragging.cancelled(opts);
+}
 
 pub const render = @import("render.zig");
 pub const render_tvg = @import("render_tvg.zig");
