@@ -1975,6 +1975,15 @@ pub fn addEvent(self: *SDLBackend, win: *dvui.Window, event: c.SDL_Event) !bool 
             try win.addEventApp(.{ .action = .quit });
             return false;
         },
+        c.SDL_EVENT_SYSTEM_THEME_CHANGED => {
+            win.systemColorSchemeChanged(self.preferredColorScheme());
+            return false;
+        },
+        // `Window.begin` reads the content scale anew; the frame after is drawn with its layout.
+        c.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, c.SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED => {
+            win.refreshWindow(@src(), null);
+            return false;
+        },
         else => {
             if (self.log_events) {
                 log.debug("unhandled SDL event type {any}\n", .{event.type});

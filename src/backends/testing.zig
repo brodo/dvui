@@ -12,7 +12,6 @@ clipboard: ?[]const u8 = null,
 paste_requested: bool = false,
 /// How many times `raise` was called
 raises: u32 = 0,
-
 pub const kind: dvui.enums.Backend = .testing;
 
 pub const TestingBackend = @This();
@@ -87,8 +86,7 @@ pub fn windowSize(self: *TestingBackend) dvui.Size.Natural {
 
 /// Return the detected additional scaling.  This represents the user's
 /// additional display scaling (usually set in their window system's
-/// settings).  Currently only called during Window.init(), so currently
-/// this sets the initial content scale.
+/// settings).  Read by each `Window.begin`.
 pub fn contentScale(_: *TestingBackend) f32 {
     return 1;
 }

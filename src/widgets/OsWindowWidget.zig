@@ -146,6 +146,10 @@ pub fn init(
             return error.OsWindowFailed;
         };
         new_dvui_win.is_primary = false;
+        // A window that takes the parent's theme follows the system as the parent does.
+        new_dvui_win.system_color_scheme = cw.system_color_scheme;
+        new_dvui_win.follow_color_scheme = dvui_win_opts.follow_color_scheme orelse
+            (cw.follow_color_scheme and dvui_win_opts.theme == null);
         win_maybe.value_ptr.* = .{ .backend = new_backend, .dvui_win = new_dvui_win };
         break :new_os_win win_maybe.value_ptr;
     };
@@ -260,6 +264,73 @@ test "eight OS windows open with the size, place and least size given, and one i
     try dvui.testing.settle(Temp.frame);
     try std.testing.expect(!Temp.raise_third);
     try std.testing.expectEqual(8, dvui.currentWindow().child_os_wins.count());
+}
+
+test "the system's theme changed reaches each OS window, and those that follow take its theme" {
+    if (dvui.backend.kind != .sdl3) return error.SkipZigTest;
+    const c = dvui.backend.c;
+    var t = try dvui.testing.init(.{ .window_init_opts = .{ .follow_color_scheme = true } });
+    defer t.deinit();
+    const Theme = dvui.Theme;
+
+    const Temp = struct {
+        fn frame() !dvui.App.Result {
+            {
+                var os_win = try dvui.osWindow(@src(), .{ .title = "follows", .hidden = true }, .{});
+                defer os_win.deinit();
+                dvui.labelNoFmt(@src(), "in a window", .{}, .{});
+            }
+            {
+                var os_win = try dvui.osWindow(@src(), .{ .title = "its own", .hidden = true }, .{
+                    .theme = Theme.builtin.jungle,
+                });
+                defer os_win.deinit();
+                dvui.labelNoFmt(@src(), "in a window", .{}, .{});
+            }
+            return .ok;
+        }
+    };
+    try dvui.testing.settle(Temp.frame);
+    const win = t.window;
+    try std.testing.expectEqual(2, win.child_os_wins.count());
+
+    // The system's own theme can't be changed by a test: each window is set to the other one,
+    // and the backend's event, as SDL gives it, brings back the system's.
+    const system = t.backend.preferredColorScheme();
+    const other: Theme = if (system == .dark) Theme.builtin.adwaita_light else Theme.builtin.adwaita_dark;
+    win.themeSet(other);
+    win.system_color_scheme = null;
+    var it = win.child_os_wins.iterator();
+    while (it.next()) |child| {
+        const w = child.value_ptr.dvui_win;
+        if (w.follow_color_scheme) w.themeSet(other);
+        w.system_color_scheme = null;
+    }
+
+    var event = std.mem.zeroes(c.SDL_Event);
+    event.type = c.SDL_EVENT_SYSTEM_THEME_CHANGED;
+    try std.testing.expect(c.SDL_PushEvent(&event));
+    try t.backend.addAllEvents(win);
+
+    try std.testing.expectEqual(system, win.system_color_scheme);
+    var follows: u32 = 0;
+    it = win.child_os_wins.iterator();
+    while (it.next()) |child| {
+        const w = child.value_ptr.dvui_win;
+        try std.testing.expectEqual(system, w.system_color_scheme);
+        if (w.follow_color_scheme) {
+            follows += 1;
+            if (system != null) try std.testing.expectEqualStrings(win.theme.name, w.theme.name);
+        } else {
+            try std.testing.expectEqualStrings(Theme.builtin.jungle.name, w.theme.name);
+        }
+    }
+    try std.testing.expectEqual(1, follows);
+    if (system) |s| {
+        const theirs: Theme = if (s == .dark) Theme.builtin.adwaita_dark else Theme.builtin.adwaita_light;
+        try std.testing.expectEqualStrings(theirs.name, win.theme.name);
+    }
+    try dvui.testing.settle(Temp.frame);
 }
 
 test "a raise reaches the window's backend" {

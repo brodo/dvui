@@ -174,6 +174,14 @@ is_primary: bool = true,
 
 cursor_requested: ?dvui.enums.Cursor = null,
 
+/// The system's light or dark preference as the backend last reported it,
+/// `null` where it reports none. Read at `init`, and set by
+/// `systemColorSchemeChanged` as it changes while the program runs.
+system_color_scheme: ?dvui.enums.ColorScheme = null,
+/// Whether a change of `system_color_scheme` swaps the built in light and
+/// dark themes of this window. See `InitOptions.follow_color_scheme`.
+follow_color_scheme: bool = false,
+
 wd: WidgetData,
 current_parent: Widget,
 rect_pixels: dvui.Rect.Physical = .{},
@@ -246,6 +254,13 @@ pub const InitOptions = struct {
     /// Does nothing if the `theme` option is populated
     color_scheme: ?dvui.enums.ColorScheme = null,
 
+    /// Whether the window takes the built in light or dark theme by the system's
+    /// light or dark as it changes while the program runs. See
+    /// `Window.follow_color_scheme`.
+    ///
+    /// `null` means follow where neither `theme` nor `color_scheme` is given.
+    follow_color_scheme: ?bool = null,
+
     /// What flavor (Mac, Windows or Linux) of keybinds to use.
     /// `null` means use mac if the target isDarwin(), linux if it is Linux
     /// or a BSD, otherwise windows
@@ -311,12 +326,12 @@ pub fn init(
         .accesskit = .{},
     };
 
+    self.system_color_scheme = backend_ctx.preferredColorScheme();
+    self.follow_color_scheme = init_opts.follow_color_scheme orelse
+        (init_opts.theme == null and init_opts.color_scheme == null);
     if (init_opts.theme) |t| {
         self.themeSet(t);
-    } else switch (init_opts.color_scheme orelse backend_ctx.preferredColorScheme() orelse .light) {
-        .light => self.themeSet(Theme.builtin.adwaita_light),
-        .dark => self.themeSet(Theme.builtin.adwaita_dark),
-    }
+    } else self.themeSet(builtinTheme(init_opts.color_scheme orelse self.system_color_scheme orelse .light));
 
     try self.initEvents();
 
@@ -583,6 +598,38 @@ pub fn addEmbeddedFontsFromTheme(self: *Self, theme: *const Theme) void {
 pub fn themeSet(self: *Self, theme: Theme) void {
     self.theme = theme;
     self.addEmbeddedFontsFromTheme(&theme);
+}
+
+/// The built in theme of a light or dark scheme.
+fn builtinTheme(scheme: dvui.enums.ColorScheme) Theme {
+    return switch (scheme) {
+        .light => Theme.builtin.adwaita_light,
+        .dark => Theme.builtin.adwaita_dark,
+    };
+}
+
+/// Called by the backend when the system's light or dark preference changes
+/// while the program runs; `null` where the system has none.
+///
+/// Sets `system_color_scheme` of this window and of each of its child OS
+/// windows, and of theirs. Each of them that follows the system
+/// (`follow_color_scheme`) and still shows a built in light or dark theme
+/// takes the one of `scheme`; a theme the program chose stays. Each is
+/// refreshed, so the program, which reads `system_color_scheme`, may choose
+/// its own theme in the frame.
+pub fn systemColorSchemeChanged(self: *Self, scheme: ?dvui.enums.ColorScheme) void {
+    self.system_color_scheme = scheme;
+    if (self.follow_color_scheme) if (scheme) |s| {
+        const shown = self.theme.name;
+        const builtin_shown = std.mem.eql(u8, shown, Theme.builtin.adwaita_light.name) or
+            std.mem.eql(u8, shown, Theme.builtin.adwaita_dark.name);
+        if (builtin_shown) self.themeSet(builtinTheme(s));
+    };
+    self.refreshWindow(@src(), null);
+    var child_win_it = self.child_os_wins.iterator();
+    while (child_win_it.next()) |child| {
+        child.value_ptr.dvui_win.systemColorSchemeChanged(scheme);
+    }
 }
 
 pub fn deinit(self: *Self) void {
@@ -2404,6 +2451,117 @@ test "the count a backend gives is the count of the click" {
     // a press dvui counts goes on from the system's count
     try std.testing.expectEqual(3, try testClick(win, .left, .press, null));
     try std.testing.expectEqual(3, try testClick(win, .left, .release, null));
+}
+
+test "a window follows the system's light or dark while its theme is a built in one" {
+    var t = try dvui.testing.init(.{ .window_init_opts = .{ .follow_color_scheme = true } });
+    defer t.deinit();
+    const win = t.window;
+    try std.testing.expectEqualStrings(Theme.builtin.adwaita_light.name, win.theme.name);
+
+    win.systemColorSchemeChanged(.dark);
+    try std.testing.expectEqual(.dark, win.system_color_scheme);
+    try std.testing.expectEqualStrings(Theme.builtin.adwaita_dark.name, win.theme.name);
+    try std.testing.expect(win.extra_frames_needed > 0);
+
+    // a system with no preference changes no theme
+    win.systemColorSchemeChanged(null);
+    try std.testing.expectEqual(null, win.system_color_scheme);
+    try std.testing.expectEqualStrings(Theme.builtin.adwaita_dark.name, win.theme.name);
+
+    win.systemColorSchemeChanged(.light);
+    try std.testing.expectEqualStrings(Theme.builtin.adwaita_light.name, win.theme.name);
+
+    // a theme the program chose stays, and the program is told
+    win.themeSet(Theme.builtin.jungle);
+    win.systemColorSchemeChanged(.dark);
+    try std.testing.expectEqual(.dark, win.system_color_scheme);
+    try std.testing.expectEqualStrings(Theme.builtin.jungle.name, win.theme.name);
+}
+
+test "a window that does not follow keeps its theme and is told the system's" {
+    // dvui.testing gives a color_scheme, which a window follows by no default
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    const win = t.window;
+    try std.testing.expect(!win.follow_color_scheme);
+
+    win.systemColorSchemeChanged(.dark);
+    try std.testing.expectEqual(.dark, win.system_color_scheme);
+    try std.testing.expectEqualStrings(Theme.builtin.adwaita_light.name, win.theme.name);
+}
+
+test "a window follows by default where the program chose no theme nor color scheme" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    inline for (.{
+        .{ Self.InitOptions{}, true },
+        .{ Self.InitOptions{ .color_scheme = .dark }, false },
+        .{ Self.InitOptions{ .theme = Theme.builtin.jungle }, false },
+        .{ Self.InitOptions{ .theme = Theme.builtin.jungle, .follow_color_scheme = true }, true },
+        .{ Self.InitOptions{ .follow_color_scheme = false }, false },
+    }) |case| {
+        // a window of the same backend, which is never begun
+        var win = try Self.init(@src(), std.testing.allocator, t.window.backend, case[0]);
+        win.is_primary = false;
+        defer win.deinit();
+        try std.testing.expectEqual(case[1], win.follow_color_scheme);
+        try std.testing.expectEqual(t.window.backend.preferredColorScheme(), win.system_color_scheme);
+    }
+}
+
+test "a window is drawn at its scale anew in each frame" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    const win = t.window;
+    const Temp = struct {
+        fn frame() !dvui.App.Result {
+            dvui.labelNoFmt(@src(), "a label", .{}, .{});
+            return .ok;
+        }
+    };
+    try dvui.testing.settle(Temp.frame);
+    const scale = win.natural_scale;
+    const natural = win.data().rect;
+
+    // The system's content scale, which a test can't change, is folded into the natural scale in
+    // `begin` with the program's own, as a move to a display of twice the scale has it.
+    win.content_scale = 2;
+    try dvui.testing.settle(Temp.frame);
+    try std.testing.expectApproxEqAbs(scale * 2, win.natural_scale, 0.01);
+    try std.testing.expectApproxEqAbs(natural.w / 2, win.data().rect.w, 0.01);
+    try std.testing.expectApproxEqAbs(natural.h / 2, win.data().rect.h, 0.01);
+
+    win.content_scale = 1;
+    try dvui.testing.settle(Temp.frame);
+    try std.testing.expectEqual(scale, win.natural_scale);
+}
+
+test "a change of the display's scale asks for a frame" {
+    if (dvui.backend.kind != .sdl3) return error.SkipZigTest;
+    const sdl = dvui.backend.c;
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    const Temp = struct {
+        fn frame() !dvui.App.Result {
+            dvui.labelNoFmt(@src(), "a label", .{}, .{});
+            return .ok;
+        }
+    };
+    inline for (.{ sdl.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, sdl.SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED }) |kind| {
+        try dvui.testing.settle(Temp.frame);
+        try std.testing.expectEqual(0, t.window.extra_frames_needed);
+        var event = std.mem.zeroes(sdl.SDL_Event);
+        event.type = kind;
+        if (kind == sdl.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+            event.window.windowID = sdl.SDL_GetWindowID(t.backend.window);
+        } else {
+            event.display.displayID = sdl.SDL_GetDisplayForWindow(t.backend.window);
+        }
+        try std.testing.expect(sdl.SDL_PushEvent(&event));
+        try t.backend.addAllEvents(t.window);
+        try std.testing.expect(t.window.extra_frames_needed > 0);
+    }
 }
 
 test {
