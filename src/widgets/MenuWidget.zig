@@ -627,7 +627,27 @@ const TestBar = struct {
         var entry = dvui.textEntry(@src(), .{ .text = .{ .buffer = &entry_buffer } }, .{ .tag = "entry" });
         entry_text = entry.textGet();
         entry.deinit();
+        for (dvui.events()) |*e| {
+            if (e.handled or e.evt != .key or e.evt.key.action != .down) continue;
+            for (window_binds) |name| {
+                if (!e.evt.key.matchBind(name)) continue;
+                e.handle(@src(), dvui.currentWindow().data());
+                reached = name;
+            }
+        }
         return .ok;
+    }
+
+    /// The keybinds the window answers after its content, and the last of them
+    /// that reached it.
+    const window_binds = [_][]const u8{ "test_f6", "test_f8", "test_d" };
+    var reached: ?[]const u8 = null;
+
+    fn bindForWindow() !void {
+        const cw = dvui.currentWindow();
+        try cw.keybinds.put(cw.gpa, "test_f6", .{ .key = .f6 });
+        try cw.keybinds.put(cw.gpa, "test_f8", .{ .key = .f8 });
+        try cw.keybinds.put(cw.gpa, "test_d", .{ .key = .d });
     }
 
     var entry_buffer: [32]u8 = @splat(0);
@@ -832,6 +852,38 @@ test "with a text entry focused, the bar takes Alt with its key, F10 and Alt alo
     try std.testing.expect(!TestBar.shown("save"));
     try std.testing.expect(!TestBar.shown("copy"));
     try dvui.testing.expectFocused("entry");
+}
+
+test "with a text entry focused, the window takes F6 and F8 with any modifier, and the entry a letter" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    defer TestBar.reached = null;
+
+    try TestBar.bindForWindow();
+    try TestBar.startInEntry();
+    const presses = [_]struct { code: enums.Key, mod: enums.Mod, bind: []const u8 }{
+        .{ .code = .f6, .mod = .none, .bind = "test_f6" },
+        .{ .code = .f6, .mod = .lshift, .bind = "test_f6" },
+        .{ .code = .f8, .mod = .none, .bind = "test_f8" },
+        .{ .code = .f8, .mod = .lcontrol, .bind = "test_f8" },
+    };
+    for (presses) |p| {
+        TestBar.reached = null;
+        try TestBar.key(p.code, p.mod);
+        try std.testing.expectEqualStrings(p.bind, TestBar.reached orelse "");
+        try dvui.testing.expectFocused("entry");
+    }
+
+    TestBar.reached = null;
+    try TestBar.keyTyping(.d, .none, "d");
+    try std.testing.expectEqual(null, TestBar.reached);
+    try std.testing.expectEqualStrings("d", TestBar.entry_text);
+
+    // with no entry focused, the letter is the window's
+    dvui.focusWidget((try dvui.testing.tagGet("content")).id, null, null);
+    try dvui.testing.settle(TestBar.frame);
+    try TestBar.key(.d, .none);
+    try std.testing.expectEqualStrings("test_d", TestBar.reached orelse "");
 }
 
 test "a menu that is no menu bar takes neither F10 nor a press of Alt, nor Alt with a key from outside" {
