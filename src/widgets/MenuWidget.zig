@@ -63,6 +63,34 @@ pub const InitOptions = struct {
     dir: enums.Direction,
     parentSubwindowId: ?dvui.Id = null,
     keyboard_nav: dvui.FloatingMenuWidget.Style = .menu,
+    /// The menu bar of its subwindow, as `dvui.menuBar` makes: the keys of
+    /// `Window.keybinds` "menu_bar" (F10) and a press of Alt alone move the
+    /// focus to its first item and back, and Alt with the access key of one
+    /// of its items picks it wherever the focus is in the subwindow.  As its
+    /// menus close, the focus goes back to the widget that had it before.
+    menu_bar: bool = false,
+};
+
+/// An item of a menu that has an access key, as it was drawn this frame.  See
+/// `MenuItemWidget.InitOptions.access_key`.
+pub const AccessKeyItem = struct {
+    /// The key, an ASCII letter in lower case or another character.
+    key: u21,
+    id: dvui.Id,
+    submenu: bool,
+};
+
+/// The menu bar of a window as it was drawn this frame, which `Window.end`
+/// gives the keys no widget took.  See `InitOptions.menu_bar`.
+pub const Bar = struct {
+    id: dvui.Id,
+    subwindow: dvui.Id,
+    items: []const AccessKeyItem,
+    first_item: ?dvui.Id,
+    /// Whether one of its menus is open.
+    open: bool,
+    /// Whether one of its items has the focus of its subwindow.
+    focused: bool,
 };
 
 wd: WidgetData,
@@ -97,6 +125,11 @@ child_popup_rect: ?Rect.Physical = null,
 // entry that happens to be under the mouse
 mouse_mode: bool = false,
 
+/// The items with an access key drawn so far this frame, in the arena.
+access_keys: std.ArrayList(AccessKeyItem) = .empty,
+/// The first item drawn this frame.
+first_item: ?dvui.Id = null,
+
 /// It's expected to call this when `self` is `undefined`
 pub fn init(self: *MenuWidget, src: std.builtin.SourceLocation, init_opts: InitOptions, opts: Options) void {
     self.* = MenuWidget{
@@ -114,6 +147,8 @@ pub fn init(self: *MenuWidget, src: std.builtin.SourceLocation, init_opts: InitO
 
     // keep this alive if it was set in MenuItemWidget
     _ = dvui.dataGet(null, self.wd.id, "_submenus_activating", void);
+    // and this, set as the keyboard moved the focus into the menu
+    _ = dvui.dataGet(null, self.wd.id, "_prev_focus", ?dvui.Id);
 
     if (dvui.dataGet(null, self.wd.id, "_mouse_mode", bool)) |mouse_mode| self.mouse_mode = mouse_mode;
 
@@ -179,8 +214,154 @@ pub fn close_chain(self: *MenuWidget, reason: CloseReason) void {
             // window that spawned it (which had focus previously)
             // should become focused again
             dvui.focusSubwindow(self.init_opts.parentSubwindowId orelse self.winId, null);
+            focusBack(self.data().id, self.winId);
         }
     }
+}
+
+/// Gives the focus back to the widget that had it as the keyboard moved it
+/// into the menu `id` of the subwindow `subwindow`, if it did.
+fn focusBack(id: dvui.Id, subwindow: dvui.Id) void {
+    const prev = dvui.dataGet(null, id, "_prev_focus", ?dvui.Id) orelse return;
+    dvui.dataRemove(null, id, "_prev_focus");
+    dvui.focusWidget(prev, subwindow, null);
+}
+
+pub fn accessKeyAdd(self: *MenuWidget, item: AccessKeyItem) void {
+    var it = item;
+    it.key = fold(it.key);
+    self.access_keys.append(dvui.currentWindow().arena(), it) catch |err| {
+        dvui.logError(@src(), err, "Menu {x} could not keep an access key", .{self.data().id});
+    };
+}
+
+/// An ASCII letter in lower case, any other character as it is.
+fn fold(key: u21) u21 {
+    return if (key < 128) std.ascii.toLower(@intCast(key)) else key;
+}
+
+/// The access key an event types: the letter or digit of a key, in lower
+/// case, or the one character of a text that is not ASCII.  A key with
+/// Control, Command or AltGr types none.
+pub fn typedKey(e: *const Event) ?u21 {
+    switch (e.evt) {
+        .key => |ke| {
+            if (ke.action != .down) return null;
+            if (ke.mod.control() or ke.mod.command() or ke.mod.has(.altgr)) return null;
+            const n: u21 = @backingInt(ke.code);
+            if (n <= @backingInt(enums.Key.z)) return 'a' + n;
+            const zero: u21 = @backingInt(enums.Key.zero);
+            if (n >= zero and n <= @backingInt(enums.Key.nine)) return '0' + (n - zero);
+            return null;
+        },
+        .text => |te| {
+            const txt = switch (te.action) {
+                .value => |v| v.txt,
+                .selection => return null,
+            };
+            const mod = dvui.currentWindow().modifiers;
+            if (mod.control() or mod.command() or mod.has(.altgr)) return null;
+            const len = std.unicode.utf8ByteSequenceLength(if (txt.len > 0) txt[0] else return null) catch return null;
+            if (len != txt.len or len == 1) return null;
+            return std.unicode.utf8Decode(txt) catch null;
+        },
+        else => return null,
+    }
+}
+
+/// Whether the event is typed with Alt held.
+fn withAlt(e: *const Event) bool {
+    return switch (e.evt) {
+        .key => |ke| ke.mod.alt(),
+        else => dvui.currentWindow().modifiers.alt(),
+    };
+}
+
+/// What an access key did in a menu.
+pub const Picked = enum { none, focused, submenu, item };
+
+/// The item of `items` whose access key is `key` gets the focus of the
+/// subwindow `subwindow` and is picked: its submenu opens, which the caller
+/// does, or it is activated in the next frame.  Where several have the key,
+/// the next of them after the focused one gets the focus and none is picked.
+pub fn accessKey(items: []const AccessKeyItem, key: u21, subwindow: dvui.Id, event_num: u16) Picked {
+    const cw = dvui.currentWindow();
+    const focused = if (cw.subwindows.get(subwindow)) |sw| sw.focused_widget_id else null;
+    var count: usize = 0;
+    var first: ?AccessKeyItem = null;
+    var after_focused: ?AccessKeyItem = null;
+    var seen_focused = false;
+    for (items) |it| {
+        if (it.key != key) continue;
+        count += 1;
+        if (first == null) first = it;
+        if (seen_focused and after_focused == null) after_focused = it;
+        if (focused != null and it.id == focused.?) seen_focused = true;
+    }
+    const target = first orelse return .none;
+    dvui.focusSubwindow(subwindow, event_num);
+    if (count > 1) {
+        dvui.focusWidget((after_focused orelse target).id, subwindow, event_num);
+        return .focused;
+    }
+    dvui.focusWidget(target.id, subwindow, event_num);
+    if (target.submenu) return .submenu;
+    dvui.dataSet(null, target.id, "_access_picked", {});
+    dvui.refresh(null, @src(), target.id);
+    return .item;
+}
+
+/// What the menu bar `bar` does with a key event no widget took: F10 and a
+/// tap of Alt (`alt_tap`) move the focus into it and back, Alt with an access
+/// key picks its item.  True where it took the event.
+pub fn barKey(bar: Bar, e: *Event, alt_tap: bool) bool {
+    const cw = dvui.currentWindow();
+    const active = bar.open or bar.focused;
+    if (!active and cw.subwindows.focused_id != bar.subwindow) return false;
+    const toggle = alt_tap or (e.evt == .key and e.evt.key.action == .down and e.evt.key.matchBind("menu_bar"));
+    if (toggle) {
+        if (active) {
+            dvui.dataSet(null, bar.id, "_sub_act", false);
+            // where the bar got the focus by a click, it leaves it
+            if (dvui.dataGet(null, bar.id, "_prev_focus", ?dvui.Id) == null)
+                dvui.focusWidget(null, bar.subwindow, null);
+            focusBack(bar.id, bar.subwindow);
+            dvui.focusSubwindow(bar.subwindow, null);
+            cw.access_keys_cued = false;
+        } else if (bar.first_item) |first| {
+            remember(bar);
+            dvui.focusSubwindow(bar.subwindow, e.num);
+            dvui.focusWidget(first, bar.subwindow, e.num);
+            cw.access_keys_cued = true;
+        } else return false;
+        dvui.refresh(null, @src(), bar.id);
+        return true;
+    }
+    if (!withAlt(e)) return false;
+    const key = typedKey(e) orelse return false;
+    if (!active) remember(bar);
+    switch (accessKey(bar.items, key, bar.subwindow, e.num)) {
+        .none => {
+            if (!active) dvui.dataRemove(null, bar.id, "_prev_focus");
+            return false;
+        },
+        .submenu => {
+            dvui.dataSet(null, bar.id, "_sub_act", true);
+            cw.access_keys_cued = true;
+        },
+        .focused => cw.access_keys_cued = true,
+        // the item acts as clicked, and the focus stays where it was
+        .item => if (!active) focusBack(bar.id, bar.subwindow),
+    }
+    dvui.refresh(null, @src(), bar.id);
+    return true;
+}
+
+/// Keeps the widget that has the focus of the bar's subwindow, or that none
+/// has, to give the focus back as the bar's menus close.
+fn remember(bar: Bar) void {
+    const sw = dvui.currentWindow().subwindows.get(bar.subwindow) orelse return;
+    dvui.dataSet(null, bar.id, "_prev_focus", sw.focused_widget_id);
 }
 
 pub fn floating(_: *MenuWidget) bool {
@@ -246,6 +427,24 @@ pub fn processEventsAfter(self: *MenuWidget) void {
         if (!dvui.eventMatch(e, .{ .id = self.data().id, .focus_id = focus_id, .r = self.data().borderRectScale().r }))
             continue;
 
+        // an access key: alone or with Alt in a floating menu that walks as a
+        // menu or a menu bar, with Alt in another menu
+        const alone = (self.floating() and self.init_opts.keyboard_nav == .menu) or self.init_opts.menu_bar;
+        if (typedKey(e)) |key| if (alone or withAlt(e)) {
+            switch (accessKey(self.access_keys.items, key, self.winId, e.num)) {
+                .none => {},
+                .submenu => {
+                    e.handle(@src(), self.data());
+                    self.submenus_activated = true;
+                    continue;
+                },
+                .focused, .item => {
+                    e.handle(@src(), self.data());
+                    continue;
+                },
+            }
+        };
+
         switch (e.evt) {
             .key => |ke| {
                 if (ke.action == .down or ke.action == .repeat) {
@@ -305,6 +504,23 @@ pub fn deinit(self: *MenuWidget) void {
         self.submenus_activated = false;
     }
 
+    if (self.init_opts.menu_bar) {
+        const cw = dvui.currentWindow();
+        if (!self.submenus_activated and !self.focused_menuItem_this_frame) {
+            // the focus left the bar some other way, as by a click
+            dvui.dataRemove(null, self.data().id, "_prev_focus");
+            cw.access_keys_cued = false;
+        }
+        cw.menu_bar = .{
+            .id = self.data().id,
+            .subwindow = self.winId,
+            .items = self.access_keys.items,
+            .first_item = self.first_item,
+            .open = self.submenus_activated,
+            .focused = self.focused_menuItem_this_frame,
+        };
+    }
+
     defer if (dvui.widgetIsAllocated(self)) dvui.widgetFree(self);
     defer self.* = undefined;
     self.box.deinit();
@@ -323,3 +539,253 @@ pub fn deinit(self: *MenuWidget) void {
 test {
     @import("std").testing.refAllDecls(@This());
 }
+
+const TestBar = struct {
+    var picked: ?[]const u8 = null;
+    /// Whether the bar is a `dvui.menuBar`, or a horizontal `dvui.menu`.
+    var is_bar = true;
+
+    fn pick(fw: *dvui.FloatingMenuWidget, what: []const u8) void {
+        picked = what;
+        fw.close();
+    }
+
+    /// A menu bar of File (Save with its key, Exit) and Edit (Copy with its key
+    /// drawn by the program, Paste and Paste Special, both with the key p), and
+    /// a button under it.
+    fn frame() !dvui.App.Result {
+        {
+            var bar = if (is_bar) dvui.menuBar(@src(), .{}) else dvui.menu(@src(), .horizontal, .{});
+            defer bar.deinit();
+            if (dvui.menuItemLabel(@src(), "File", .{ .submenu = true, .access_key = 'F' }, .{ .tag = "file" })) |r| {
+                var fw = dvui.floatingMenu(@src(), .{ .from = r }, .{});
+                defer fw.deinit();
+                const save: MenuItemWidget.InitOptions = .{ .access_key = 's', .shortcut = "Ctrl+S" };
+                if (dvui.menuItemLabel(@src(), "Save", save, .{ .tag = "save" }) != null) pick(fw, "save");
+                if (dvui.menuItemLabel(@src(), "Exit", .{ .access_key = 'x' }, .{ .tag = "exit" }) != null)
+                    pick(fw, "exit");
+            }
+            if (dvui.menuItemLabel(@src(), "Edit", .{ .submenu = true, .access_key = 'e' }, .{ .tag = "edit" })) |r| {
+                var fw = dvui.floatingMenu(@src(), .{ .from = r }, .{});
+                defer fw.deinit();
+                {
+                    const copy: MenuItemWidget.InitOptions = .{ .access_key = 'c', .shortcut = "Ctrl+C" };
+                    var mi = dvui.menuItem(@src(), copy, .{ .tag = "copy", .expand = .horizontal });
+                    defer mi.deinit();
+                    var line = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal });
+                    defer line.deinit();
+                    dvui.labelAccessKey(@src(), "Copy", 'c', .{}, .{ .expand = .horizontal, .tag = "copy.label" });
+                    dvui.menuItemShortcut(@src(), "Ctrl+C", .{ .tag = "copy.key" });
+                    if (mi.activeRect() != null) pick(fw, "copy");
+                }
+                if (dvui.menuItemLabel(@src(), "Paste", .{ .access_key = 'p' }, .{ .tag = "paste" }) != null)
+                    pick(fw, "paste");
+                if (dvui.menuItemLabel(@src(), "Paste Special", .{ .access_key = 'p' }, .{ .tag = "special" }) != null)
+                    pick(fw, "special");
+            }
+        }
+        _ = dvui.button(@src(), "content", .{}, .{ .tag = "content" });
+        return .ok;
+    }
+
+    fn shown(tag_name: []const u8) bool {
+        const t = dvui.tagGet(tag_name) orelse return false;
+        return t.visible;
+    }
+
+    fn start() !void {
+        picked = null;
+        try dvui.testing.settle(frame);
+        dvui.focusWidget((try dvui.testing.tagGet("content")).id, null, null);
+        try dvui.testing.settle(frame);
+    }
+
+    fn key(code: enums.Key, mod: enums.Mod) !void {
+        try dvui.testing.pressKey(code, mod);
+        try dvui.testing.settle(frame);
+    }
+
+    /// Alt pressed and released alone, as a backend reports it: the release
+    /// has no modifier left.
+    fn altTap() !void {
+        const cw = dvui.currentWindow();
+        _ = try cw.addEventKey(.{ .code = .left_alt, .mod = .lalt, .action = .down });
+        _ = try cw.addEventKey(.{ .code = .left_alt, .mod = .none, .action = .up });
+        try dvui.testing.settle(frame);
+    }
+};
+
+test "Alt with an access key opens a menu of the bar, a letter picks its item, the focus goes back" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    try TestBar.start();
+    try std.testing.expect(!dvui.accessKeysShown());
+
+    try TestBar.key(.f, .lalt);
+    try std.testing.expect(TestBar.shown("save"));
+    try dvui.testing.expectNotFocused("content");
+
+    // a letter alone picks the item of the open menu, which closes
+    try TestBar.key(.s, .none);
+    try std.testing.expectEqualStrings("save", TestBar.picked.?);
+    try std.testing.expect(!TestBar.shown("save"));
+    try dvui.testing.expectFocused("content");
+
+    // with Alt too, and without regard to case
+    try TestBar.start();
+    try TestBar.key(.f, .lalt);
+    try TestBar.key(.x, .lalt);
+    try std.testing.expectEqualStrings("exit", TestBar.picked.?);
+    try dvui.testing.expectFocused("content");
+
+    // Alt with another menu's key, while a menu is open, opens that menu
+    try TestBar.start();
+    try TestBar.key(.f, .lalt);
+    try TestBar.key(.e, .lalt);
+    try std.testing.expect(!TestBar.shown("save"));
+    try std.testing.expect(TestBar.shown("copy"));
+    try TestBar.key(.c, .none);
+    try std.testing.expectEqualStrings("copy", TestBar.picked.?);
+
+    // Escape closes the menu and gives the focus back
+    try TestBar.start();
+    try TestBar.key(.e, .lalt);
+    try std.testing.expect(TestBar.shown("copy"));
+    try TestBar.key(.escape, .none);
+    try std.testing.expect(!TestBar.shown("copy"));
+    try dvui.testing.expectFocused("content");
+
+    // a key no item has, and a key with Control, picks nothing
+    try TestBar.start();
+    try TestBar.key(.q, .lalt);
+    try TestBar.key(.f, .lcontrol);
+    try std.testing.expect(!TestBar.shown("save"));
+    try dvui.testing.expectFocused("content");
+}
+
+test "a key two items of a menu have moves the focus between them and picks neither" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    try TestBar.start();
+
+    try TestBar.key(.e, .lalt);
+    try TestBar.key(.p, .none);
+    try dvui.testing.expectFocused("paste");
+    try TestBar.key(.p, .none);
+    try dvui.testing.expectFocused("special");
+    try TestBar.key(.p, .none);
+    try dvui.testing.expectFocused("paste");
+    try std.testing.expect(TestBar.picked == null);
+    try std.testing.expect(TestBar.shown("copy"));
+}
+
+test "F10 and a press of Alt alone move the focus to the menu bar and back, and show the access keys" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    for ([_]bool{ false, true }) |by_alt| {
+        try TestBar.start();
+        if (by_alt) try TestBar.altTap() else try TestBar.key(.f10, .none);
+        try dvui.testing.expectFocused("file");
+        try std.testing.expect(!TestBar.shown("save"));
+        try std.testing.expect(dvui.accessKeysShown());
+
+        // the bar walks by the arrows, and a letter alone opens its menu
+        try TestBar.key(.right, .none);
+        try dvui.testing.expectFocused("edit");
+        try TestBar.key(.f, .none);
+        try std.testing.expect(TestBar.shown("save"));
+        try TestBar.key(.escape, .none);
+        try dvui.testing.expectFocused("content");
+        try std.testing.expect(!dvui.accessKeysShown());
+
+        // the same key again leaves the bar
+        if (by_alt) try TestBar.altTap() else try TestBar.key(.f10, .none);
+        try dvui.testing.expectFocused("file");
+        if (by_alt) try TestBar.altTap() else try TestBar.key(.f10, .none);
+        try dvui.testing.expectFocused("content");
+        try std.testing.expect(!dvui.accessKeysShown());
+    }
+
+    // where no widget had the focus, none has it after
+    try TestBar.start();
+    dvui.focusWidget(null, null, null);
+    try dvui.testing.settle(TestBar.frame);
+    try TestBar.key(.f10, .none);
+    try dvui.testing.expectFocused("file");
+    try TestBar.key(.f10, .none);
+    try std.testing.expect(dvui.focusedWidgetId() == null);
+
+    // where a click left the focus on the bar, F10 takes it off
+    try dvui.testing.moveTo("file");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(TestBar.frame);
+    try TestBar.key(.escape, .none);
+    try dvui.testing.expectFocused("file");
+    try TestBar.key(.f10, .none);
+    try dvui.testing.expectNotFocused("file");
+
+    // Alt pressed with another key between is no tap, nor is Alt with Shift
+    try TestBar.start();
+    const cw = dvui.currentWindow();
+    _ = try cw.addEventKey(.{ .code = .left_alt, .mod = .lalt, .action = .down });
+    try dvui.testing.pressKey(.tab, .lalt);
+    _ = try cw.addEventKey(.{ .code = .left_alt, .mod = .none, .action = .up });
+    try dvui.testing.settle(TestBar.frame);
+    try std.testing.expect(!TestBar.shown("save"));
+    try dvui.testing.expectNotFocused("file");
+}
+
+test "a menu that is no menu bar takes neither F10 nor a press of Alt, nor Alt with a key from outside" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    TestBar.is_bar = false;
+    defer TestBar.is_bar = true;
+    try TestBar.start();
+
+    try TestBar.key(.f10, .none);
+    try TestBar.altTap();
+    try TestBar.key(.f, .lalt);
+    try dvui.testing.expectFocused("content");
+    try std.testing.expect(!TestBar.shown("save"));
+}
+
+test "Alt held shows the access keys; the shortcut is drawn at the item's right end" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    try TestBar.start();
+
+    const cw = dvui.currentWindow();
+    _ = try cw.addEventKey(.{ .code = .left_alt, .mod = .lalt, .action = .down });
+    try dvui.testing.settle(TestBar.frame);
+    try std.testing.expect(dvui.accessKeysShown());
+    var alt_control: enums.Mod = .lalt;
+    alt_control.combine(.lcontrol);
+    _ = try cw.addEventKey(.{ .code = .left_control, .mod = alt_control, .action = .down });
+    try std.testing.expect(!dvui.accessKeysShown());
+    _ = try cw.addEventKey(.{ .code = .left_alt, .mod = .none, .action = .up });
+    try std.testing.expect(!dvui.accessKeysShown());
+
+    try TestBar.key(.e, .lalt);
+    const item = (try dvui.testing.tagGet("copy")).rect;
+    const label = (try dvui.testing.tagGet("copy.label")).rect;
+    const shortcut = (try dvui.testing.tagGet("copy.key")).rect;
+    const s = dvui.windowNaturalScale();
+    try std.testing.expect(shortcut.x >= label.x + label.w);
+    try std.testing.expect(item.x + item.w - (shortcut.x + shortcut.w) < 12 * s);
+    // the item is as wide as the widest, Paste Special, or as its label and key
+    try std.testing.expect(item.w >= (try dvui.testing.tagGet("special")).rect.w - 1);
+}
+
+test "the access key's offsets in a label" {
+    const at = dvui.accessKeyIndex("Exit", 'X').?;
+    try std.testing.expectEqual(@as(usize, 1), at.start);
+    try std.testing.expectEqual(@as(usize, 2), at.end);
+    try std.testing.expectEqual(@as(usize, 0), dvui.accessKeyIndex("File", 'f').?.start);
+    const umlaut = dvui.accessKeyIndex("Größe", 'ö').?;
+    try std.testing.expectEqual(@as(usize, 2), umlaut.start);
+    try std.testing.expectEqual(@as(usize, 4), umlaut.end);
+    try std.testing.expect(dvui.accessKeyIndex("Copy", 'z') == null);
+}
+
+const MenuItemWidget = dvui.MenuItemWidget;

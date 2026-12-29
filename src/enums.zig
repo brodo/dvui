@@ -11,6 +11,16 @@ pub const DialogButtonOrder = enum {
     ok_cancel,
 };
 
+/// When the access keys of menu items are underlined, by
+/// `Window.access_key_underline`.  See `dvui.accessKeysShown`.
+pub const AccessKeyUnderline = enum {
+    /// While Alt is held alone, and while the keyboard has moved the focus
+    /// into the menu bar, as Windows, GNOME and KDE show them by default.
+    alt,
+    /// Always, as the setting of Windows and KDE to show them has it.
+    always,
+};
+
 /// Set by backend through `Window.addEventMouseWheel`.  Usually a best-effort
 /// guess from scroll deltas (smooth trackpad-style vs discrete wheel ticks).
 /// See `dvui.mouseType`.

@@ -124,6 +124,18 @@ input_by_keyboard: bool = false,
 /// repeats and its release are taken too.
 escape_taken: bool = false,
 
+/// When the access keys of menu items are underlined.  See
+/// `dvui.enums.AccessKeyUnderline` and `dvui.accessKeysShown`.
+access_key_underline: dvui.enums.AccessKeyUnderline = .alt,
+/// Whether the keyboard moved the focus into the menu bar, which shows the
+/// access keys until its menus close.
+access_keys_cued: bool = false,
+/// The menu bar drawn this frame, see `dvui.menuBar`.
+menu_bar: ?dvui.MenuWidget.Bar = null,
+/// Whether Alt is pressed with no other key since, so that its release opens
+/// the menu bar.
+alt_tap: bool = false,
+
 /// Uses `gpa` allocator
 min_sizes: dvui.TrackingAutoHashMap(Id, Size, .put_only, void) = .empty,
 /// Uses `gpa` allocator
@@ -258,6 +270,9 @@ pub const InitOptions = struct {
     open_flag: ?*bool = null,
 
     button_order: ?dvui.enums.DialogButtonOrder = null,
+
+    /// `null` means `.alt`.
+    access_key_underline: ?dvui.enums.AccessKeyUnderline = null,
 };
 
 pub fn init(
@@ -309,6 +324,7 @@ pub fn init(
         .windows => .ok_cancel,
         else => .cancel_ok,
     };
+    self.access_key_underline = init_opts.access_key_underline orelse .alt;
 
     const kb = init_opts.keybinds orelse blk: {
         if (builtin.os.tag.isDarwin()) {
@@ -332,6 +348,15 @@ pub fn init(
         try self.keybinds.putNoClobber(self.gpa, "context_menu_1", .{
             .key = .f10,
             .shift = true,
+            .control = false,
+            .alt = false,
+            .command = false,
+        });
+
+        // moves the focus into the menu bar and back, see `dvui.menuBar`
+        try self.keybinds.putNoClobber(self.gpa, "menu_bar", .{
+            .key = .f10,
+            .shift = false,
             .control = false,
             .alt = false,
             .command = false,
@@ -1919,6 +1944,32 @@ pub fn endRendering(self: *Self, opts: endOptions) void {
     self.end_rendering_done = true;
 }
 
+/// Whether `e` ends a tap of Alt: its release, after its press with no other
+/// key and no press of a pointer between, neither taken by a widget.
+fn altTap(self: *Self, e: *const Event) bool {
+    switch (e.evt) {
+        .key => |ke| {
+            if (ke.code != .left_alt and ke.code != .right_alt) {
+                if (ke.action == .down) self.alt_tap = false;
+                return false;
+            }
+            switch (ke.action) {
+                .down => self.alt_tap = !e.handled and !ke.mod.control() and !ke.mod.shift() and !ke.mod.command(),
+                .repeat => {},
+                .up => {
+                    defer self.alt_tap = false;
+                    return self.alt_tap and !e.handled;
+                },
+            }
+        },
+        .mouse => |me| if (me.action == .press) {
+            self.alt_tap = false;
+        },
+        else => {},
+    }
+    return false;
+}
+
 /// End of this window gui's rendering.  Renders retained dialogs and all
 /// deferred rendering (subwindows, focus highlights).  Returns micros we
 /// want between last call to `begin` and next call to `begin` (or null
@@ -1937,8 +1988,17 @@ pub fn end(self: *Self, opts: endOptions) !?u32 {
     const evts = dvui.events();
     var tab_dir: dvui.Point = .{};
     for (evts) |*e| {
+        const alt_tapped = self.altTap(e);
+
         // this is the end of the line for all events, only eventMatch where needed
         if (e.handled) continue;
+
+        if (self.menu_bar) |bar| if (e.evt == .key or e.evt == .text) {
+            if (dvui.MenuWidget.barKey(bar, e, alt_tapped)) {
+                e.handle(@src(), self.data());
+                continue;
+            }
+        };
 
         // global - deal with unhandled mouse release to stop drag (maybe the
         // widget went away, or we had a cross-widget drag where the mouse up
@@ -2033,6 +2093,8 @@ pub fn end(self: *Self, opts: endOptions) !?u32 {
             }
         }
     }
+
+    self.menu_bar = null;
 
     if (tab_dir.nonZero()) {
         const angle = std.math.atan2(tab_dir.y, tab_dir.x);
