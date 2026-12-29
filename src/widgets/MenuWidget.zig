@@ -624,7 +624,32 @@ const TestBar = struct {
             }
         }
         _ = dvui.button(@src(), "content", .{}, .{ .tag = "content" });
+        var entry = dvui.textEntry(@src(), .{ .text = .{ .buffer = &entry_buffer } }, .{ .tag = "entry" });
+        entry_text = entry.textGet();
+        entry.deinit();
         return .ok;
+    }
+
+    var entry_buffer: [32]u8 = @splat(0);
+    /// What the text entry under the bar holds.
+    var entry_text: []const u8 = "";
+
+    /// Gives the focus to the text entry, emptied.
+    fn startInEntry() !void {
+        entry_buffer = @splat(0);
+        try start();
+        dvui.focusWidget((try dvui.testing.tagGet("entry")).id, null, null);
+        try dvui.testing.settle(frame);
+    }
+
+    /// A key typing `text`, as a backend reports it: its press, the text, its
+    /// release.
+    fn keyTyping(code: enums.Key, mod: enums.Mod, text: []const u8) !void {
+        const cw = dvui.currentWindow();
+        _ = try cw.addEventKey(.{ .code = code, .mod = mod, .action = .down });
+        _ = try cw.addEventText(.{ .text = text });
+        _ = try cw.addEventKey(.{ .code = code, .mod = mod, .action = .up });
+        try dvui.testing.settle(frame);
     }
 
     fn shown(tag_name: []const u8) bool {
@@ -773,6 +798,40 @@ test "F10 and a press of Alt alone move the focus to the menu bar and back, and 
     try dvui.testing.settle(TestBar.frame);
     try std.testing.expect(!TestBar.shown("save"));
     try dvui.testing.expectNotFocused("file");
+}
+
+test "with a text entry focused, the bar takes Alt with its key, F10 and Alt alone, and the entry what types" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    try TestBar.startInEntry();
+    try TestBar.key(.f, .lalt);
+    try std.testing.expect(TestBar.shown("save"));
+    try TestBar.key(.escape, .none);
+    try std.testing.expect(!TestBar.shown("save"));
+    try dvui.testing.expectFocused("entry");
+
+    for ([_]bool{ false, true }) |by_alt| {
+        try TestBar.startInEntry();
+        if (by_alt) try TestBar.altTap() else try TestBar.key(.f10, .none);
+        try dvui.testing.expectFocused("file");
+        if (by_alt) try TestBar.altTap() else try TestBar.key(.f10, .none);
+        try dvui.testing.expectFocused("entry");
+    }
+
+    // a letter, Option with a letter as macOS types it, and AltGr as Windows
+    // reports it, Control with Alt, type in the entry and open no menu
+    try TestBar.startInEntry();
+    try TestBar.keyTyping(.f, .none, "f");
+    try TestBar.keyTyping(.f, .lalt, "ƒ");
+    var altgr: enums.Mod = .lcontrol;
+    altgr.combine(.ralt);
+    try TestBar.keyTyping(.e, altgr, "€");
+    try TestBar.keyTyping(.q, .altgr, "@");
+    try std.testing.expectEqualStrings("fƒ€@", TestBar.entry_text);
+    try std.testing.expect(!TestBar.shown("save"));
+    try std.testing.expect(!TestBar.shown("copy"));
+    try dvui.testing.expectFocused("entry");
 }
 
 test "a menu that is no menu bar takes neither F10 nor a press of Alt, nor Alt with a key from outside" {

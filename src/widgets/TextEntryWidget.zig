@@ -1276,6 +1276,9 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
             if (self.history == null and (e.evt.key.matchBind("undo") or e.evt.key.matchBind("redo")))
                 break :blk;
 
+            // the keys of a menu bar, `dvui.menuBar`, are for what holds the entry
+            if (forMenuBar(e)) break :blk;
+
             switch (e.evt.key.code) {
                 .escape => {}, // used to exit a popup
                 .enter => if (self.init_opts.multiline or !self.init_opts.pass_enter) e.handle(@src(), self.data()),
@@ -1293,6 +1296,25 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
             }
         }
     }
+}
+
+/// Whether the key event `e`, which the entry has no use for, is one a menu bar
+/// takes: Alt pressed or released alone, the keybind "menu_bar" (F10), or a key
+/// with Alt that types no text.  A key with Control, Command or AltGr is none:
+/// Windows reports AltGr as Control with Alt.  A key with Alt types where the
+/// next event is text, as Option with a letter does on macOS, or AltGr where
+/// the system reports it as Alt.
+fn forMenuBar(e: *const Event) bool {
+    const ke = e.evt.key;
+    if (ke.code == .left_alt or ke.code == .right_alt) return true;
+    if (ke.matchBind("menu_bar")) return true;
+    if (!ke.mod.alt() or ke.mod.control() or ke.mod.command() or ke.mod.has(.altgr)) return false;
+    const evts = dvui.events();
+    for (evts, 0..) |*other, i| {
+        if (other != e) continue;
+        return i + 1 >= evts.len or evts[i + 1].evt != .text;
+    }
+    return true;
 }
 
 /// The start of the paragraph before `at`: of the paragraph `at` is in, or
