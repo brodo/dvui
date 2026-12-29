@@ -4533,7 +4533,10 @@ pub fn menuItemLabel(src: std.builtin.SourceLocation, label_str: []const u8, ini
         var line = box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal });
         defer line.deinit();
         labelAccessKey(@src(), label_str, init_opts.access_key, .{}, labelopts.override(.{ .expand = .horizontal }));
-        menuItemShortcut(@src(), shortcut, mi.style().strip());
+        // stripped as the label is, but for the margin it keeps from the label
+        var shortcut_opts = mi.style().strip();
+        shortcut_opts.margin = null;
+        menuItemShortcut(@src(), shortcut, shortcut_opts);
     } else {
         labelAccessKey(@src(), label_str, init_opts.access_key, .{}, labelopts);
     }
