@@ -81,7 +81,8 @@ pub fn windowSize(self: Backend) dvui.Size.Natural {
 ///
 /// This is usually set by the user in their window system settings.  It can
 /// change if the user changes it (rare), or if a window moves from one monitor
-/// to another.
+/// to another. `Window.begin` reads it each frame, so a backend that wakes the
+/// program as it changes has each window drawn at the new scale.
 pub fn contentScale(self: Backend) f32 {
     return self.impl.contentScale();
 }
@@ -284,6 +285,9 @@ pub fn openURL(self: Backend, url: []const u8, new_window: bool) GenericError!vo
 }
 
 /// Get the preferredColorScheme if available
+///
+/// A backend that is told when it changes calls `Window.systemColorSchemeChanged`
+/// of its primary window with the new value.
 pub fn preferredColorScheme(self: Backend) ?dvui.enums.ColorScheme {
     return self.impl.preferredColorScheme();
 }

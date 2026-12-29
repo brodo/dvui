@@ -841,16 +841,6 @@ pub fn addAllEvents(self: *SDLBackend, win: *dvui.Window) !void {
             // "global" event are managed by "primary" window
             _ = try self.addEvent(win, event);
         }
-        //switch (event.type) {
-        //    // TODO: revisit with sdl3
-        //    //c.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED => {
-        //    //std.debug.print("sdl window scale changed event\n", .{});
-        //    //},
-        //    //c.SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED => {
-        //    //std.debug.print("sdl display scale changed event\n", .{});
-        //    //},
-        //    else => {},
-        //}
     }
 }
 
@@ -2362,6 +2352,24 @@ pub fn addEvent(self: *SDLBackend, win: *dvui.Window, event: c.SDL_Event) !bool 
                         if (self.log_events) {
                             log.debug("SDL pinch end\n", .{});
                         }
+                        return false;
+                    },
+                    // A global event, which reaches the primary window, and through it every child.
+                    c.SDL_EVENT_SYSTEM_THEME_CHANGED => {
+                        const scheme = self.preferredColorScheme();
+                        if (self.log_events) {
+                            log.debug("SDL system theme changed to {any}\n", .{scheme});
+                        }
+                        win.systemColorSchemeChanged(scheme);
+                        return false;
+                    },
+                    // `Window.begin` reads the content scale of each window anew; the frame after
+                    // is drawn with the layout of the new scale.
+                    c.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, c.SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED => {
+                        if (self.log_events) {
+                            log.debug("SDL scale changed, content scale {d}\n", .{self.contentScale()});
+                        }
+                        win.refreshWindow(@src(), null);
                         return false;
                     },
                     else => {
