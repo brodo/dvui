@@ -30,7 +30,8 @@ pub const InitOptions = struct {
     /// is disabled.  This does not by itself disable the button.  It's
     /// recommended to provide some user feedback as to why the action can't be
     /// taken.  Suggestions:
-    /// * tooltip on the button
+    /// * tooltip on the button, with `FloatingTooltipWidget.InitOptions.focus_id`
+    ///   so it shows at the keyboard's focus too
     /// * show a toast
     /// * dynamically swap the button for a label, or add a label next to the button
     grayed: bool = false,

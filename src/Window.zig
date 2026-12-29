@@ -24,6 +24,11 @@ last_registered_id_this_frame: Id = .zero,
 /// registered, and its physical border rect then.  See `dvui.focusedWidgetRect`.
 focused_widget_rect: ?struct { id: Id, rect: dvui.Rect.Physical } = null,
 scroll_to_focused: bool = false,
+/// The tooltip the pointer began to show this frame and the frame before, by
+/// which a tooltip shown at the focus hides.  See
+/// `FloatingTooltipWidget.InitOptions.focus_id`.
+tooltip_by_pointer: ?Id = null,
+tooltip_by_pointer_prev: ?Id = null,
 
 /// natural rect telling the backend where our text input box is:
 /// * when non-null, we want an on screen keyboard if needed (phones)
@@ -1652,6 +1657,8 @@ pub fn begin(
     self.text_input_rect = null;
     self.last_focused_id_this_frame = .zero;
     self.last_focused_id_in_subwindow = .zero;
+    self.tooltip_by_pointer_prev = self.tooltip_by_pointer;
+    self.tooltip_by_pointer = null;
 
     // just in case something went wrong, start at zero
     dvui.TabIndexGroup.current = .zero;

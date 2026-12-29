@@ -970,13 +970,23 @@ test "a letter typed in a menu reaches the next item whose words start with it, 
     try std.testing.expectEqualStrings("new", TestMarks.picked.?);
 }
 
-test "a disabled item acts neither by a key nor by a click, and shows its reason as it is hovered" {
+test "a disabled item acts neither by a key nor by a click, and shows its reason as it is hovered or reached" {
     var t = try dvui.testing.init(.{});
     defer t.deinit();
     try TestMarks.open();
+    const cw = dvui.currentWindow();
+    const menu_open = cw.subwindows.stack.items.len;
 
+    // the keys reach it and show its reason, the pointer away
     try TestMarks.key(.e, .none);
     try dvui.testing.expectFocused("export");
+    try std.testing.expectEqual(menu_open + 1, cw.subwindows.stack.items.len);
+    try TestMarks.key(.up, .none);
+    try std.testing.expectEqual(menu_open, cw.subwindows.stack.items.len);
+    try TestMarks.key(.down, .none);
+    try dvui.testing.expectFocused("export");
+    try std.testing.expectEqual(menu_open + 1, cw.subwindows.stack.items.len);
+
     try TestMarks.key(.enter, .none);
     try dvui.testing.moveTo("export");
     try dvui.testing.click(.left);
@@ -985,7 +995,6 @@ test "a disabled item acts neither by a key nor by a click, and shows its reason
     try std.testing.expect(TestBar.shown("export"));
 
     // its tooltip is a subwindow of its own while the pointer rests on it
-    const cw = dvui.currentWindow();
     const hovered = cw.subwindows.stack.items.len;
     try dvui.testing.moveTo("new");
     try dvui.testing.settle(TestMarks.frame);
