@@ -71,13 +71,22 @@ pub const InitOptions = struct {
     menu_bar: bool = false,
 };
 
-/// An item of a menu that has an access key, as it was drawn this frame.  See
-/// `MenuItemWidget.InitOptions.access_key`.
+/// An item of a menu that has an access key, or words the letters typed reach,
+/// as it was drawn this frame.  See `MenuItemWidget.InitOptions.access_key` and
+/// `MenuItemWidget.InitOptions.type_ahead`.
 pub const AccessKeyItem = struct {
     /// The key, an ASCII letter in lower case or another character.
     key: u21,
     id: dvui.Id,
     submenu: bool,
+    kind: Kind = .access_key,
+
+    pub const Kind = enum {
+        /// The item's access key.
+        access_key,
+        /// The first character of the item's words.
+        type_ahead,
+    };
 };
 
 /// The menu bar of a window as it was drawn this frame, which `Window.end`
@@ -130,6 +139,12 @@ access_keys: std.ArrayList(AccessKeyItem) = .empty,
 /// The first item drawn this frame.
 first_item: ?dvui.Id = null,
 
+/// Whether an item of the menu had a mark in the frame before, so that each
+/// item keeps the column of the marks.  See `MenuItemWidget.InitOptions.mark`.
+marks: bool = false,
+/// Whether an item drawn so far this frame has a mark.
+marks_this_frame: bool = false,
+
 /// It's expected to call this when `self` is `undefined`
 pub fn init(self: *MenuWidget, src: std.builtin.SourceLocation, init_opts: InitOptions, opts: Options) void {
     self.* = MenuWidget{
@@ -144,6 +159,7 @@ pub fn init(self: *MenuWidget, src: std.builtin.SourceLocation, init_opts: InitO
     }
 
     self.focused_menuItem = dvui.dataGet(null, self.wd.id, "_has_focused_menuItem", bool) orelse false;
+    self.marks = dvui.dataGet(null, self.wd.id, "_marks", bool) orelse false;
 
     // keep this alive if it was set in MenuItemWidget
     _ = dvui.dataGet(null, self.wd.id, "_submenus_activating", void);
@@ -284,24 +300,20 @@ pub const Picked = enum { none, focused, submenu, item };
 /// subwindow `subwindow` and is picked: its submenu opens, which the caller
 /// does, or it is activated in the next frame.  Where several have the key,
 /// the next of them after the focused one gets the focus and none is picked.
-pub fn accessKey(items: []const AccessKeyItem, key: u21, subwindow: dvui.Id, event_num: u16) Picked {
-    const cw = dvui.currentWindow();
-    const focused = if (cw.subwindows.get(subwindow)) |sw| sw.focused_widget_id else null;
-    var count: usize = 0;
-    var first: ?AccessKeyItem = null;
-    var after_focused: ?AccessKeyItem = null;
-    var seen_focused = false;
-    for (items) |it| {
-        if (it.key != key) continue;
-        count += 1;
-        if (first == null) first = it;
-        if (seen_focused and after_focused == null) after_focused = it;
-        if (focused != null and it.id == focused.?) seen_focused = true;
-    }
-    const target = first orelse return .none;
+/// Where no item has the key as its access key and `type_ahead` is true, the
+/// next item whose words start with it gets the focus, and none is picked.
+pub fn accessKey(items: []const AccessKeyItem, key: u21, type_ahead: bool, subwindow: dvui.Id, event_num: u16) Picked {
+    const found = nextWithKey(items, key, .access_key, subwindow) orelse {
+        if (!type_ahead) return .none;
+        const reached = nextWithKey(items, key, .type_ahead, subwindow) orelse return .none;
+        dvui.focusSubwindow(subwindow, event_num);
+        dvui.focusWidget(reached.item.id, subwindow, event_num);
+        return .focused;
+    };
+    const target = found.item;
     dvui.focusSubwindow(subwindow, event_num);
-    if (count > 1) {
-        dvui.focusWidget((after_focused orelse target).id, subwindow, event_num);
+    if (found.count > 1) {
+        dvui.focusWidget(target.id, subwindow, event_num);
         return .focused;
     }
     dvui.focusWidget(target.id, subwindow, event_num);
@@ -309,6 +321,30 @@ pub fn accessKey(items: []const AccessKeyItem, key: u21, subwindow: dvui.Id, eve
     dvui.dataSet(null, target.id, "_access_picked", {});
     dvui.refresh(null, @src(), target.id);
     return .item;
+}
+
+/// The item of `items` of `kind` with the key `key` that is next after the one
+/// with the focus of `subwindow`, or the first, and how many have the key.
+fn nextWithKey(
+    items: []const AccessKeyItem,
+    key: u21,
+    kind: AccessKeyItem.Kind,
+    subwindow: dvui.Id,
+) ?struct { item: AccessKeyItem, count: usize } {
+    const cw = dvui.currentWindow();
+    const focused = if (cw.subwindows.get(subwindow)) |sw| sw.focused_widget_id else null;
+    var count: usize = 0;
+    var first: ?AccessKeyItem = null;
+    var after_focused: ?AccessKeyItem = null;
+    var seen_focused = false;
+    for (items) |it| {
+        if (it.kind != kind or it.key != key) continue;
+        count += 1;
+        if (first == null) first = it;
+        if (seen_focused and after_focused == null) after_focused = it;
+        if (focused != null and it.id == focused.?) seen_focused = true;
+    }
+    return .{ .item = after_focused orelse first orelse return null, .count = count };
 }
 
 /// What the menu bar `bar` does with a key event no widget took: F10 and a
@@ -340,7 +376,7 @@ pub fn barKey(bar: Bar, e: *Event, alt_tap: bool) bool {
     if (!withAlt(e)) return false;
     const key = typedKey(e) orelse return false;
     if (!active) remember(bar);
-    switch (accessKey(bar.items, key, bar.subwindow, e.num)) {
+    switch (accessKey(bar.items, key, false, bar.subwindow, e.num)) {
         .none => {
             if (!active) dvui.dataRemove(null, bar.id, "_prev_focus");
             return false;
@@ -431,7 +467,7 @@ pub fn processEventsAfter(self: *MenuWidget) void {
         // menu or a menu bar, with Alt in another menu
         const alone = (self.floating() and self.init_opts.keyboard_nav == .menu) or self.init_opts.menu_bar;
         if (typedKey(e)) |key| if (alone or withAlt(e)) {
-            switch (accessKey(self.access_keys.items, key, self.winId, e.num)) {
+            switch (accessKey(self.access_keys.items, key, alone and !withAlt(e), self.winId, e.num)) {
                 .none => {},
                 .submenu => {
                     e.handle(@src(), self.data());
@@ -528,6 +564,9 @@ pub fn deinit(self: *MenuWidget) void {
     dvui.dataSet(null, self.data().id, "_mouse_mode", self.mouse_mode);
     dvui.dataSet(null, self.data().id, "_sub_act", self.submenus_activated);
     dvui.dataSet(null, self.data().id, "_has_focused_menuItem", self.focused_menuItem_this_frame);
+    // the items are drawn again where the column of the marks comes or goes
+    if (self.marks_this_frame != self.marks) dvui.refresh(null, @src(), self.data().id);
+    dvui.dataSet(null, self.data().id, "_marks", self.marks_this_frame);
     // always overwrite with value from this frame to prevent saving stale value
     dvui.dataSet(null, self.data().id, "_child_popup", self.child_popup_rect);
     self.data().minSizeSetAndRefresh();
@@ -786,6 +825,174 @@ test "the access key's offsets in a label" {
     try std.testing.expectEqual(@as(usize, 2), umlaut.start);
     try std.testing.expectEqual(@as(usize, 4), umlaut.end);
     try std.testing.expect(dvui.accessKeyIndex("Copy", 'z') == null);
+}
+
+const TestMarks = struct {
+    var picked: ?[]const u8 = null;
+    /// Whether Show Hidden and the two of Sort have their marks.
+    var marked = true;
+    /// The role Show Hidden has.
+    var hidden_role: ?AccessKit.Role = null;
+
+    fn pick(fw: *dvui.FloatingMenuWidget, what: []const u8) void {
+        picked = what;
+        fw.close();
+    }
+
+    /// An item of words drawn by the program, its label tagged `label_tag`.
+    fn item(
+        src: std.builtin.SourceLocation,
+        words: []const u8,
+        item_opts: MenuItemWidget.InitOptions,
+        tag: []const u8,
+        label_tag: []const u8,
+        data_out: ?*dvui.WidgetData,
+    ) bool {
+        var mi = dvui.menuItem(src, item_opts, .{ .tag = tag, .expand = .horizontal, .data_out = data_out });
+        defer mi.deinit();
+        dvui.labelNoFmt(@src(), words, .{}, mi.style().strip().override(.{ .tag = label_tag }));
+        return mi.activeRect() != null;
+    }
+
+    /// A menu bar of View: New Window, with the access key w; Show Hidden, checked;
+    /// Sort by Name and Sort by Date, of which Name has the dot; and Export,
+    /// disabled with its reason.  Each item's words reach it by their first
+    /// letter.
+    fn frame() !dvui.App.Result {
+        {
+            var bar = dvui.menuBar(@src(), .{});
+            defer bar.deinit();
+            const view: MenuItemWidget.InitOptions = .{ .submenu = true, .access_key = 'v' };
+            if (dvui.menuItemLabel(@src(), "View", view, .{ .tag = "view" })) |r| {
+                var fw = dvui.floatingMenu(@src(), .{ .from = r }, .{});
+                defer fw.deinit();
+                const new: MenuItemWidget.InitOptions = .{ .access_key = 'w', .type_ahead = "New Window" };
+                if (item(@src(), "New Window", new, "new", "new.label", null)) pick(fw, "new");
+                var wd: dvui.WidgetData = undefined;
+                const hidden: MenuItemWidget.InitOptions = .{
+                    .mark = if (marked) .{ .check = true } else null,
+                    .type_ahead = "Show Hidden",
+                };
+                if (item(@src(), "Show Hidden", hidden, "hidden", "hidden.label", &wd)) pick(fw, "hidden");
+                hidden_role = wd.options.role;
+                const name: MenuItemWidget.InitOptions = .{
+                    .mark = if (marked) .{ .radio = true } else null,
+                    .type_ahead = "Sort by Name",
+                };
+                if (item(@src(), "Sort by Name", name, "name", "name.label", null)) pick(fw, "name");
+                const date: MenuItemWidget.InitOptions = .{
+                    .mark = if (marked) .{ .radio = false } else null,
+                    .type_ahead = "Sort by Date",
+                };
+                if (item(@src(), "Sort by Date", date, "date", "date.label", null)) pick(fw, "date");
+                const export_: MenuItemWidget.InitOptions = .{
+                    .disabled = true,
+                    .disabled_reason = "Nothing is selected to export",
+                    .type_ahead = "Export",
+                };
+                if (item(@src(), "Export", export_, "export", "export.label", null)) pick(fw, "export");
+            }
+        }
+        _ = dvui.button(@src(), "content", .{}, .{ .tag = "content" });
+        return .ok;
+    }
+
+    fn open() !void {
+        picked = null;
+        try dvui.testing.settle(frame);
+        dvui.focusWidget((try dvui.testing.tagGet("content")).id, null, null);
+        try dvui.testing.settle(frame);
+        try key(.v, .lalt);
+        try std.testing.expect(TestBar.shown("new"));
+    }
+
+    fn key(code: enums.Key, mod: enums.Mod) !void {
+        try dvui.testing.pressKey(code, mod);
+        try dvui.testing.settle(frame);
+    }
+
+    /// How far the label tagged `label_tag` starts right of its item `tag`.
+    fn indent(tag: []const u8, label_tag: []const u8) !f32 {
+        return (try dvui.testing.tagGet(label_tag)).rect.x - (try dvui.testing.tagGet(tag)).rect.x;
+    }
+};
+
+test "the labels of a menu's items start at one left edge, with and without marks" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    defer TestMarks.marked = true;
+
+    TestMarks.marked = false;
+    try TestMarks.open();
+    const bare = try TestMarks.indent("new", "new.label");
+    try std.testing.expectEqual(bare, try TestMarks.indent("hidden", "hidden.label"));
+    try std.testing.expectEqual(@as(?AccessKit.Role, .menu_item), TestMarks.hidden_role);
+    try TestMarks.key(.escape, .none);
+
+    TestMarks.marked = true;
+    try TestMarks.open();
+    const marked = try TestMarks.indent("new", "new.label");
+    // the column of the marks: a mark as high as a line, and the space after it
+    try std.testing.expect(marked > bare + 10 * dvui.windowNaturalScale());
+    for ([_][2][]const u8{
+        .{ "hidden", "hidden.label" },
+        .{ "name", "name.label" },
+        .{ "date", "date.label" },
+        .{ "export", "export.label" },
+    }) |tags| try std.testing.expectEqual(marked, try TestMarks.indent(tags[0], tags[1]));
+    try std.testing.expectEqual(@as(?AccessKit.Role, .menu_item_check_box), TestMarks.hidden_role);
+}
+
+test "a letter typed in a menu reaches the next item whose words start with it, where no item has it as its key" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    try TestMarks.open();
+
+    try TestMarks.key(.s, .none);
+    try dvui.testing.expectFocused("hidden");
+    try TestMarks.key(.s, .none);
+    try dvui.testing.expectFocused("name");
+    try TestMarks.key(.s, .none);
+    try dvui.testing.expectFocused("date");
+    try TestMarks.key(.s, .none);
+    try dvui.testing.expectFocused("hidden");
+    try TestMarks.key(.n, .none);
+    try dvui.testing.expectFocused("new");
+    try std.testing.expect(TestMarks.picked == null);
+    try std.testing.expect(TestBar.shown("new"));
+
+    // with Alt, a letter is an access key alone
+    try TestMarks.key(.s, .lalt);
+    try dvui.testing.expectFocused("new");
+
+    // an access key picks its item
+    try TestMarks.key(.w, .none);
+    try std.testing.expectEqualStrings("new", TestMarks.picked.?);
+}
+
+test "a disabled item acts neither by a key nor by a click, and shows its reason as it is hovered" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    try TestMarks.open();
+
+    try TestMarks.key(.e, .none);
+    try dvui.testing.expectFocused("export");
+    try TestMarks.key(.enter, .none);
+    try dvui.testing.moveTo("export");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(TestMarks.frame);
+    try std.testing.expect(TestMarks.picked == null);
+    try std.testing.expect(TestBar.shown("export"));
+
+    // its tooltip is a subwindow of its own while the pointer rests on it
+    const cw = dvui.currentWindow();
+    const hovered = cw.subwindows.stack.items.len;
+    try dvui.testing.moveTo("new");
+    try dvui.testing.settle(TestMarks.frame);
+    try std.testing.expectEqual(hovered - 1, cw.subwindows.stack.items.len);
+    try dvui.testing.moveTo("export");
+    try dvui.testing.settle(TestMarks.frame);
+    try std.testing.expectEqual(hovered, cw.subwindows.stack.items.len);
 }
 
 const MenuItemWidget = dvui.MenuItemWidget;

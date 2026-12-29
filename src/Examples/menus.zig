@@ -5,6 +5,7 @@ const RadioChoice = enum(u8) {
 };
 
 var checkbox_bool: bool = false;
+var wrap_bool: bool = true;
 var radio_choice: RadioChoice = @fromBackingInt(@intCast(0));
 
 /// ![image](Examples-menus.png)
@@ -67,8 +68,24 @@ pub fn menus() void {
             if (dvui.menuItemLabel(@src(), "Edit", .{ .submenu = true, .access_key = 'e' }, .{})) |r| {
                 var fw = dvui.floatingMenu(@src(), .{ .from = r }, .{});
                 defer fw.deinit();
-                _ = dvui.menuItemLabel(@src(), "Dummy", .{}, .{ .expand = .horizontal });
-                _ = dvui.menuItemLabel(@src(), "Dummy Long", .{}, .{ .expand = .horizontal });
+                // a mark keeps a column for every item; a letter reaches an item by its first one
+                const undo: dvui.MenuItemWidget.InitOptions = .{
+                    .disabled = true,
+                    .disabled_reason = "Nothing to undo",
+                    .type_ahead = "Undo",
+                };
+                _ = dvui.menuItemLabel(@src(), "Undo", undo, .{ .expand = .horizontal });
+                const wrap: dvui.MenuItemWidget.InitOptions = .{
+                    .mark = .{ .check = wrap_bool },
+                    .type_ahead = "Wrap",
+                };
+                if (dvui.menuItemLabel(@src(), "Wrap", wrap, .{ .expand = .horizontal }) != null) {
+                    wrap_bool = !wrap_bool;
+                    fw.close();
+                }
+                const horizontal: dvui.Options = .{ .expand = .horizontal };
+                _ = dvui.menuItemLabel(@src(), "Dummy", .{ .type_ahead = "Dummy" }, horizontal);
+                _ = dvui.menuItemLabel(@src(), "Dummy Long", .{ .type_ahead = "Dummy Long" }, horizontal);
                 _ = dvui.menuItemLabel(@src(), "Dummy Super Long", .{}, .{ .expand = .horizontal });
             }
 

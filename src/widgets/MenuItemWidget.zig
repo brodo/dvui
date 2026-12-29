@@ -44,6 +44,46 @@ pub const InitOptions = struct {
     /// `dvui.menuItemLabel` draws at the item's right end.  The program acts
     /// on the key itself.
     shortcut: ?[]const u8 = null,
+
+    /// The item's mark, a check or a radio dot, and whether it is on.  It is
+    /// drawn in a column at the left of the item's contents, which every item
+    /// of a menu keeps once one of its items has a mark, so their contents
+    /// start at one left edge.  The item is told to AccessKit as a checkbox or
+    /// a radio button of a menu, checked or unchecked.  Null for an item that
+    /// marks nothing.
+    mark: ?Mark = null,
+
+    /// Whether the item can't act now: drawn grayed, it is neither activated
+    /// nor opens its submenu, by a click, a key or its access key, and is told
+    /// to AccessKit as disabled.  It still takes the focus, as the arrows and
+    /// the pointer reach it.
+    disabled: bool = false,
+
+    /// Why the item is disabled, shown as its tooltip while the pointer rests
+    /// on it, and told to AccessKit as its description.  Read only where
+    /// `disabled` is true.
+    disabled_reason: ?[]const u8 = null,
+
+    /// The item's words, whose first letter typed in its open menu moves the
+    /// focus to it where no item of the menu has that access key, and to the
+    /// next of them where several start with it; it picks none.  The menus
+    /// that take it are those that take an access key alone.  Null for an item
+    /// the letters don't reach.
+    type_ahead: ?[]const u8 = null,
+};
+
+/// What an item's mark is, and whether it is on.
+pub const Mark = union(enum) {
+    /// A check, of an item that turns a setting on or off.
+    check: bool,
+    /// A dot, of one item of several of which one is on.
+    radio: bool,
+
+    pub fn on(self: Mark) bool {
+        return switch (self) {
+            inline else => |v| v,
+        };
+    }
 };
 
 wd: WidgetData,
@@ -53,15 +93,36 @@ activated: bool = false,
 show_active: bool = false,
 mouse_over: bool = false,
 hover_t: f32 = 0,
+/// The width of the column of the marks at the left of the contents, 0 in a
+/// menu with no marks.
+mark_column: f32 = 0,
 
 /// It's expected to call this when `self` is `undefined`
 pub fn init(self: *MenuItemWidget, src: std.builtin.SourceLocation, init_opts: InitOptions, opts: Options) void {
-    const options = defaults.override(opts);
+    var options = defaults.override(opts);
+    if (init_opts.mark) |mark| if (opts.role == null) {
+        options.role = switch (mark) {
+            .check => .menu_item_check_box,
+            .radio => .menu_item_radio,
+        };
+    };
+    var column: f32 = 0;
+    if (menu()) |m| {
+        if (init_opts.mark != null) m.marks_this_frame = true;
+        // the column of the marks, as the menu had it in the frame before
+        if (m.marks) {
+            column = markColumnWidth(options);
+            var pad = options.paddingGet();
+            pad.x += column;
+            options.padding = pad;
+        }
+    }
     const wd = WidgetData.init(src, .{}, options);
 
     self.* = .{
         .wd = wd,
         .init_opts = init_opts,
+        .mark_column = column,
     };
 
     self.data().register();
@@ -91,6 +152,52 @@ pub fn init(self: *MenuItemWidget, src: std.builtin.SourceLocation, init_opts: I
             if (len > 0) AccessKit.nodeSetAccessKeyWithLength(ak_node, &buf, len);
         }
         if (self.init_opts.shortcut) |sc| AccessKit.nodeSetKeyboardShortcutWithLength(ak_node, sc.ptr, sc.len);
+        if (self.init_opts.mark) |mark|
+            AccessKit.nodeSetToggled(ak_node, if (mark.on()) AccessKit.Toggled.ak_true else AccessKit.Toggled.ak_false);
+        if (self.init_opts.disabled) {
+            AccessKit.nodeSetDisabled(ak_node);
+            if (self.init_opts.disabled_reason) |why| AccessKit.nodeSetDescriptionWithLength(ak_node, why.ptr, why.len);
+        }
+    }
+}
+
+/// The first character of `words`, null where they have none.
+fn firstCharacter(words: []const u8) ?u21 {
+    var it = (std.unicode.Utf8View.init(words) catch return null).iterator();
+    return it.nextCodepoint();
+}
+
+/// The width of the column of the marks in a menu whose items have `options`:
+/// a mark as high as a line of the text, and the space after it.
+fn markColumnWidth(options: Options) f32 {
+    return options.fontGet().textHeight() + options.paddingGet().x;
+}
+
+/// Draws the item's mark, where it is on, in the column at the left of its
+/// contents, in the color of its text.
+fn drawMark(self: *MenuItemWidget, mark: Mark) void {
+    if (!mark.on() or !menu().?.marks) return;
+    const opts = self.style();
+    const rs = self.data().contentRectScale();
+    const size = opts.fontGet().textHeight() * rs.s;
+    const x = rs.r.x - self.mark_column * rs.s;
+    const r: Rect.Physical = .{ .x = x, .y = rs.r.y + (rs.r.h - size) / 2, .w = size, .h = size };
+    const color = opts.color(.text);
+    switch (mark) {
+        .check => {
+            const thick = @max(1.0, size / 8);
+            var path: dvui.Path.Builder = .init(dvui.currentWindow().lifo());
+            defer path.deinit();
+            path.addPoint(.{ .x = r.x + 0.2 * r.w, .y = r.y + 0.52 * r.h });
+            path.addPoint(.{ .x = r.x + 0.42 * r.w, .y = r.y + 0.74 * r.h });
+            path.addPoint(.{ .x = r.x + 0.8 * r.w, .y = r.y + 0.28 * r.h });
+            dvui.Path.stroke(&.{path.build()}, .{ .thickness = thick, .color = color });
+        },
+        .radio => dvui.Path.stroke(&.{.{ .start = r.center() }}, .{
+            .thickness = size / 3,
+            .color = color,
+            .endcap_style = .round,
+        }),
     }
 }
 
@@ -141,6 +248,7 @@ pub fn drawBackground(self: *MenuItemWidget) void {
         } else if (self.data().options.backgroundGet()) {
             rs.r.fill(cr, .{ .color = cols.color(.fill), .fade = 1.0 });
         }
+        if (self.init_opts.mark) |mark| self.drawMark(mark);
     }
 }
 
@@ -164,6 +272,10 @@ pub fn style(self: *MenuItemWidget) Options {
         opts.color_fill = opts.color(.fill).lerp(opts.color_fill_hover orelse opts.color(.fill_hover), self.hover_t);
         opts.color_text = opts.color(.text).lerp(opts.color_text_hover orelse opts.color(.text_hover), self.hover_t);
     }
+    if (self.init_opts.disabled) {
+        // grayed as a grayed button is
+        opts.color_text = .{ .color = dvui.Color.average(opts.color(.text).toColor(), opts.color(.fill).toColor()) };
+    }
 
     return opts;
 }
@@ -182,7 +294,10 @@ pub fn processEvents(self: *MenuItemWidget) void {
     }
 }
 
+/// The item's rect where it was activated, or where its submenu is to be open;
+/// null for a disabled item.
 pub fn activeRect(self: *const MenuItemWidget) ?Rect.Natural {
+    if (self.init_opts.disabled) return null;
     var act = false;
     if (self.init_opts.submenu) {
         if (menu().?.submenus_activated and (self.data().id == dvui.focusedWidgetIdInCurrentSubwindow())) {
@@ -331,9 +446,16 @@ pub fn processEvent(self: *MenuItemWidget, e: *Event) void {
 pub fn deinit(self: *MenuItemWidget) void {
     defer if (dvui.widgetIsAllocated(self)) dvui.widgetFree(self);
     defer self.* = undefined;
-    if (self.init_opts.access_key) |key| if (menu()) |m| {
-        m.accessKeyAdd(.{ .key = key, .id = self.data().id, .submenu = self.init_opts.submenu });
+    if (self.init_opts.disabled) if (self.init_opts.disabled_reason) |why| {
+        dvui.tooltip(@src(), .{ .active_rect = self.data().borderRectScale().r }, "{s}", .{why}, .{});
     };
+    if (menu()) |m| {
+        const id = self.data().id;
+        const submenu = self.init_opts.submenu;
+        if (self.init_opts.access_key) |key| m.accessKeyAdd(.{ .key = key, .id = id, .submenu = submenu });
+        if (self.init_opts.type_ahead) |words| if (firstCharacter(words)) |first|
+            m.accessKeyAdd(.{ .key = first, .id = id, .submenu = submenu, .kind = .type_ahead });
+    }
     self.data().minSizeSetAndRefresh();
     self.data().minSizeReportToParent();
     dvui.parentReset(self.data().id, self.data().parent);
