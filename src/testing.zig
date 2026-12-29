@@ -79,6 +79,9 @@ pub const InitOptions = struct {
     window_init_opts: Window.InitOptions = .{},
     image_dir: ?[]const u8 = null,
     snapshot_dir: []const u8 = "snapshots",
+    /// Whether the system's fonts are read (`Font.Cache.system_fonts`): off,
+    /// so that a test draws the same on every system.
+    system_fonts: bool = false,
 };
 
 pub fn init(options: InitOptions) !Self {
@@ -129,6 +132,7 @@ pub fn init(options: InitOptions) !Self {
 
     const window = try options.allocator.create(Window);
     window.* = try dvui.Window.init(@src(), options.allocator, backend.backend(), window_init_opts);
+    window.fonts.system_fonts = options.system_fonts;
 
     window.begin(0) catch unreachable;
 
