@@ -2509,9 +2509,11 @@ test "a press past click_interval_ns begins a run of clicks" {
 
     switch (dvui.backend.kind) {
         .testing => {
+            // the testing backend's clock goes on with each read of it
+            const first = t.backend.time;
             try std.testing.expectEqual(1, try testClick(win, .left, .press, null));
             try std.testing.expectEqual(1, try testClick(win, .left, .release, null));
-            t.backend.time += win.click_interval_ns;
+            t.backend.time = first + win.click_interval_ns;
             try std.testing.expectEqual(2, try testClick(win, .left, .press, null));
             try std.testing.expectEqual(2, try testClick(win, .left, .release, null));
             t.backend.time += win.click_interval_ns + 1;
