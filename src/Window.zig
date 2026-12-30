@@ -688,8 +688,9 @@ pub fn systemFocusChanged(self: *Self, focused: bool) void {
 
 /// Whether this OS window has the system's keyboard focus: `system_focus`, or
 /// `system_focus_override` where it is set.  Without it a text entry draws no
-/// caret, and selected text is drawn in the colors of a widget without the
-/// focus (`Theme.selectionColors`).
+/// caret, no ring of the focus is drawn (`dvui.focusVisible`), and selected
+/// text is drawn in the colors of a widget without the focus
+/// (`Theme.selectionColors`).
 pub fn hasSystemFocus(self: *const Self) bool {
     return self.system_focus_override orelse self.system_focus;
 }

@@ -767,9 +767,14 @@ pub fn focusWidget(id: ?Id, subwindow_id: ?Id, event_num: ?u16) void {
 /// Text entry widgets are the exception and draw their focus ring no matter
 /// how they were focused.
 ///
+/// Always false if the OS window does not have the system's focus
+/// (`Window.hasSystemFocus`), so no ring is drawn in an inactive window, as
+/// on Windows and in GTK.  The ring is drawn again when the window gains it.
+///
 /// Only valid between `Window.begin`and `Window.end`.
 pub fn focusVisible() bool {
-    return currentWindow().focus_by_keyboard;
+    const cw = currentWindow();
+    return cw.hasSystemFocus() and cw.focus_by_keyboard;
 }
 
 /// Shows or hides the focus ring of the focused widget.
@@ -859,6 +864,65 @@ test "the ring of the focus is drawn after a key, not after a click" {
     // and it is a ring: the field without the focus draws less
     try Temp.clickOn("first");
     try std.testing.expect(field_clicked > try Temp.triangles());
+}
+
+test "no ring of the focus is drawn in a window without the system's focus" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    const Temp = struct {
+        fn frame() !dvui.App.Result {
+            _ = dvui.button(@src(), "first", .{}, .{ .tag = "first" });
+            _ = dvui.button(@src(), "second", .{}, .{ .tag = "second" });
+            var te = dvui.textEntry(@src(), .{}, .{ .tag = "field" });
+            te.deinit();
+            return .ok;
+        }
+        /// The triangles of the last frame, with the mouse away from every widget.
+        fn triangles() !u32 {
+            const r = windowRectPixels();
+            _ = try currentWindow().addEventMouseMotion(.{ .pt = .{ .x = r.w - 10, .y = r.h - 10 } });
+            try dvui.testing.settle(frame);
+            return currentWindow().renderStats().triangles;
+        }
+    };
+
+    try dvui.testing.settle(Temp.frame);
+    const none = try Temp.triangles();
+
+    // Tab gives the focus to a button and shows its ring
+    try dvui.testing.pressKey(.tab, .none);
+    try dvui.testing.settle(Temp.frame);
+    try dvui.testing.expectFocused("first");
+    const ring = try Temp.triangles();
+    try std.testing.expect(ring > none);
+
+    // the window loses the system's focus: the button keeps the focus, and its ring goes
+    t.window.systemFocusChanged(false);
+    try dvui.testing.expectFocused("first");
+    try std.testing.expect(!focusVisible());
+    try std.testing.expectEqual(none, try Temp.triangles());
+
+    // and the ring is back as the window gains it, with no key between
+    t.window.systemFocusChanged(true);
+    try std.testing.expect(focusVisible());
+    try std.testing.expectEqual(ring, try Temp.triangles());
+
+    // a text entry, whose ring is drawn however it got the focus, draws none either
+    try dvui.testing.moveTo("field");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(Temp.frame);
+    try dvui.testing.expectFocused("field");
+    const field = try Temp.triangles();
+    try std.testing.expect(field > none);
+    t.window.systemFocusChanged(false);
+    try std.testing.expectEqual(none, try Temp.triangles());
+
+    // as with a program that says the window has none
+    t.window.systemFocusChanged(true);
+    try std.testing.expectEqual(field, try Temp.triangles());
+    t.window.system_focus_override = false;
+    try std.testing.expectEqual(none, try Temp.triangles());
 }
 
 /// Id of the focused widget (if any) in the focused subwindow.

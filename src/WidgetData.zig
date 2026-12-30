@@ -286,9 +286,10 @@ pub fn focusBorder(self: *const WidgetData) void {
 }
 
 /// Draws the focus ring however the focus came, also after a click.
-/// Use this only for text-entry widgets.
+/// Use this only for text-entry widgets.  Draws nothing if the OS window
+/// does not have the system's focus.
 pub fn focusBorderAlways(self: *const WidgetData) void {
-    if (self.visible()) {
+    if (self.visible() and dvui.currentWindow().hasSystemFocus()) {
         const rs = self.borderRectScale();
         const thick = 2 * rs.s;
         const t = dvui.stateFade(self.id, "_focus_fade", true, dvui.hover_fade_secs);
