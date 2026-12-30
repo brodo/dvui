@@ -1935,6 +1935,7 @@ fn addTextExInner(self: *TextLayoutWidget, text_in: []const u8, action: AddTextE
             // shared rect (e.g. the whole TextLayoutWidget) for a continuous
             // sweep across multiple lines/runs.
             const text_col = options.color(.text).split();
+            const sel_col = dvui.themeGet().selectionColors(self.focus_at_start);
             dvui.renderText(.{
                 .font = font,
                 .text = rtxt,
@@ -1945,7 +1946,8 @@ fn addTextExInner(self: *TextLayoutWidget, text_in: []const u8, action: AddTextE
                 .background_color = if (options.color_fill) |cog| cog.toColor() else null,
                 .sel_start = self.selection.start -| self.bytes_seen,
                 .sel_end = self.selection.end -| self.bytes_seen,
-                .sel_color = (dvui.themeGet().text_select orelse dvui.themeGet().color(.highlight, .fill)).opacity(0.75),
+                .sel_color = sel_col.fill,
+                .sel_text_color = sel_col.text,
                 .kerning = self.kerning,
                 .kern_in = &kern_buf,
                 .ak_opts = textrun_info,
@@ -2795,6 +2797,63 @@ test "a double click selects the word and a triple click the line" {
     try dvui.testing.click(.left);
     try dvui.testing.settle(fns.frame);
     try std.testing.expectEqual(fns.selection.start, fns.selection.end);
+}
+
+test "selected text is drawn in the theme's selection colors, which differ without the focus" {
+    var t = try dvui.testing.init(.{ .window_size = .{ .w = 400, .h = 200 } });
+    defer t.deinit();
+    const Color = dvui.Color;
+
+    var theme = dvui.themeGet();
+    theme.selection = .{
+        .fill = Color.blue,
+        .text = Color.white,
+        .fill_unfocused = Color.gray,
+        .text_unfocused = Color.black,
+    };
+    dvui.themeSet(theme);
+
+    const fns = struct {
+        var focus = false;
+        var sel_color: ?Color = null;
+        var sel_text_color: ?Color = null;
+
+        fn frame() !dvui.App.Result {
+            // keep what is drawn as render commands, to read them
+            const cw = dvui.currentWindow();
+            var drawn: std.ArrayList(dvui.RenderCommand) = .empty;
+            const rendering = dvui.renderingSet(false);
+            const deferred = cw.defer_render_cmds;
+            cw.defer_render_cmds = &drawn;
+            {
+                var tl = dvui.textLayout(@src(), .{}, .{});
+                if (focus) dvui.focusWidget(tl.data().id, null, null);
+                tl.selection.* = .{ .start = 0, .end = 3, .cursor = 3 };
+                tl.addText("abcdef", .{});
+                tl.deinit();
+            }
+            cw.defer_render_cmds = deferred;
+            _ = dvui.renderingSet(rendering);
+
+            for (drawn.items) |cmd| switch (cmd.cmd) {
+                .text => |text| if ((text.sel_start orelse 0) < (text.sel_end orelse 0)) {
+                    sel_color = text.sel_color;
+                    sel_text_color = text.sel_text_color;
+                },
+                else => {},
+            };
+            return .ok;
+        }
+    };
+
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqual(Color.gray, fns.sel_color);
+    try std.testing.expectEqual(Color.black, fns.sel_text_color);
+
+    fns.focus = true;
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqual(Color.blue, fns.sel_color);
+    try std.testing.expectEqual(Color.white, fns.sel_text_color);
 }
 
 test "State left at deinit comes back next frame" {

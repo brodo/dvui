@@ -206,6 +206,9 @@ pub const TextOptions = struct {
     sel_start: ?usize = null,
     sel_end: ?usize = null,
     sel_color: ?Color = null,
+    /// Color of the selected characters, in place of `color` and `gradient`.
+    /// If null, they are drawn as the rest.
+    sel_text_color: ?Color = null,
     /// A part of `text` underlined, by its byte offsets, as the access key of
     /// a menu item.  Drawn as `Font.underline` is, under that part alone.
     underline_start: ?usize = null,
@@ -218,8 +221,8 @@ pub const TextOptions = struct {
 
 /// Only renders a single line of text.  Newlines are rendered as spaces.
 ///
-/// Selection will be colored with the current themes accent color,
-/// with the text color being set to the themes fill color.
+/// The selection is filled with `sel_color`, or the current theme's focus
+/// color, and its characters drawn in `sel_text_color` where it is given.
 ///
 /// Only valid between `Window.begin`and `Window.end`.
 pub fn renderText(opts: TextOptions) Backend.GenericError!void {
@@ -288,6 +291,7 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
 
     const color = opts.color.opacity(cw.alpha);
     const col: Color.PMA = .fromColor(color);
+    const sel_col: ?Color.PMA = if (opts.sel_text_color) |c| .fromColor(c.opacity(cw.alpha)) else null;
 
     // Sample fresh per-vertex below when set; leave `col` as the flat
     // fallback for background/selection/underline/strike, which stay flat.
@@ -406,10 +410,13 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
         if (gi.w > 0) {
             const vtx_offset: dvui.Vertex.Index = @intCast(builder.vertexes.items.len);
             var v: Vertex = undefined;
+            // a selected character drawn in `sel_text_color` takes no gradient
+            const glyph_col = if (sel_in) sel_col orelse col else col;
+            const gradient = if (sel_in and sel_col != null) null else opts.gradient;
 
             v.pos.x = leftx;
             v.pos.y = start.y + (fce_ascent - gi.topBearing) * target_fraction;
-            v.col = if (opts.gradient) |g| .fromColor(g.sample(gradient_bounds, v.pos).opacity(cw.alpha)) else col;
+            v.col = if (gradient) |g| .fromColor(g.sample(gradient_bounds, v.pos).opacity(cw.alpha)) else glyph_col;
             v.uv = gi.uv;
             builder.appendVertex(v);
 
@@ -425,18 +432,18 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
             v.pos.x = x + (gi.leftBearing + gi.w) * target_fraction;
             max_x = v.pos.x;
             v.uv[0] = gi.uv[0] + gi.w / atlas_size.w;
-            if (opts.gradient) |g| v.col = .fromColor(g.sample(gradient_bounds, v.pos).opacity(cw.alpha));
+            if (gradient) |g| v.col = .fromColor(g.sample(gradient_bounds, v.pos).opacity(cw.alpha));
             builder.appendVertex(v);
 
             v.pos.y = start.y + (fce_ascent - gi.topBearing + gi.h) * target_fraction;
             sel_max_y = @max(sel_max_y, v.pos.y);
             v.uv[1] = gi.uv[1] + gi.h / atlas_size.h;
-            if (opts.gradient) |g| v.col = .fromColor(g.sample(gradient_bounds, v.pos).opacity(cw.alpha));
+            if (gradient) |g| v.col = .fromColor(g.sample(gradient_bounds, v.pos).opacity(cw.alpha));
             builder.appendVertex(v);
 
             v.pos.x = leftx;
             v.uv[0] = gi.uv[0];
-            if (opts.gradient) |g| v.col = .fromColor(g.sample(gradient_bounds, v.pos).opacity(cw.alpha));
+            if (gradient) |g| v.col = .fromColor(g.sample(gradient_bounds, v.pos).opacity(cw.alpha));
             builder.appendVertex(v);
 
             // triangles must be counter-clockwise (y going down) to avoid backface culling
