@@ -3367,6 +3367,7 @@ const DisplayToolTip = struct {
         {
             const display_opts = StructOptions(dvui.FloatingTooltipWidget.InitOptions).initWithDefaults(.{
                 .delay = .{ .number = .{ .label = "delay (µs)" } },
+                .fade = .{ .number = .{ .label = "fade (µs)" } },
                 .active_rect = .defaultConst,
             }, null);
             dvui.structUI(@src(), "init_opts", &init_opts, 1, .{display_opts}, .{});

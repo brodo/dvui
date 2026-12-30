@@ -136,6 +136,15 @@ access_key_underline: dvui.enums.AccessKeyUnderline = .alt,
 /// `dvui.enums.CaretBlink`.  A text entry draws a frame at each change of its
 /// caret, by a timer, and none between.
 caret_blink: ?dvui.enums.CaretBlink = null,
+/// When the pointer shows a tooltip and how long it stays, `null` where it
+/// shows as soon as the pointer is in its rect.  See `dvui.enums.TooltipRest`.
+/// A tooltip waits by a timer, and draws no frame while it waits.
+tooltip_rest: ?dvui.enums.TooltipRest = null,
+/// The frame time a tooltip the pointer showed was last drawn in, and whether
+/// one was drawn this frame, by which the next tooltip shows after
+/// `TooltipRest.next_ms`.
+tooltip_pointer_ns: ?i128 = null,
+tooltip_pointer_shown: bool = false,
 /// Whether this OS window has the system's keyboard focus, as the backend last
 /// reported it: read from `Backend.hasFocus` at `init`, and set by
 /// `systemFocusChanged` as it changes.  See `hasSystemFocus`.
@@ -319,6 +328,9 @@ pub const InitOptions = struct {
 
     /// `null` means the caret doesn't blink.
     caret_blink: ?dvui.enums.CaretBlink = null,
+
+    /// `null` means a tooltip shows as soon as the pointer is in its rect.
+    tooltip_rest: ?dvui.enums.TooltipRest = null,
 };
 
 pub fn init(
@@ -372,6 +384,7 @@ pub fn init(
     };
     self.access_key_underline = init_opts.access_key_underline orelse .alt;
     self.caret_blink = init_opts.caret_blink;
+    self.tooltip_rest = init_opts.tooltip_rest;
     self.system_focus = backend_ctx.hasFocus();
 
     const kb = init_opts.keybinds orelse blk: {
@@ -1704,6 +1717,9 @@ pub fn begin(
     self.last_focused_id_in_subwindow = .zero;
     self.tooltip_by_pointer_prev = self.tooltip_by_pointer;
     self.tooltip_by_pointer = null;
+    // shown the frame before, it was shown until this frame
+    if (self.tooltip_pointer_shown) self.tooltip_pointer_ns = self.frame_time_ns;
+    self.tooltip_pointer_shown = false;
 
     // just in case something went wrong, start at zero
     dvui.TabIndexGroup.current = .zero;
