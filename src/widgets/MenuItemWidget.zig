@@ -66,11 +66,13 @@ pub const InitOptions = struct {
     /// `disabled` is true.
     disabled_reason: ?[]const u8 = null,
 
-    /// The item's words, whose first letter typed in its open menu moves the
-    /// focus to it where no item of the menu has that access key, and to the
-    /// next of them where several start with it; it picks none.  The menus
-    /// that take it are those that take an access key alone.  Null for an item
-    /// the letters don't reach.
+    /// The item's words, which the keys typed in its open menu reach where no
+    /// item of the menu has the key as its access key (`dvui.TypeAhead`): the
+    /// keys typed within a second of each other move the focus to the next
+    /// item whose words start with them, case ignored, a letter typed again to
+    /// the next that starts with it; they pick none, and pass over a disabled
+    /// item.  The menus that take it are those that take an access key alone,
+    /// and a dropdown's.  Null for an item the keys don't reach.
     type_ahead: ?[]const u8 = null,
 };
 
@@ -459,8 +461,14 @@ pub fn deinit(self: *MenuItemWidget) void {
         const id = self.data().id;
         const submenu = self.init_opts.submenu;
         if (self.init_opts.access_key) |key| m.accessKeyAdd(.{ .key = key, .id = id, .submenu = submenu });
-        if (self.init_opts.type_ahead) |words| if (firstCharacter(words)) |first|
-            m.accessKeyAdd(.{ .key = first, .id = id, .submenu = submenu, .kind = .type_ahead });
+        if (self.init_opts.type_ahead) |words| if (firstCharacter(words)) |first| m.accessKeyAdd(.{
+            .key = first,
+            .id = id,
+            .submenu = submenu,
+            .kind = .type_ahead,
+            .words = words,
+            .disabled = self.init_opts.disabled,
+        });
     }
     self.data().minSizeSetAndRefresh();
     self.data().minSizeReportToParent();

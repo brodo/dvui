@@ -70,6 +70,7 @@ pub fn init(self: *DropdownWidget, src: std.builtin.SourceLocation, init_opts: I
     self.menuItem.drawBackground();
 
     if (dvui.dataGet(null, self.data().id, "_drop_adjust", f32)) |adjust| self.drop_adjust = adjust;
+    TypeAhead.keep(self.data().id);
 
     const label_text: ?[]const u8 = blk: {
         if (self.init_options.selected_index == null) {
@@ -213,8 +214,37 @@ pub fn dropped(self: *DropdownWidget) bool {
     return false;
 }
 
+/// The choice the keys typed reach while the dropdown is closed and has the
+/// focus, picked at once, as Windows' and GTK's dropdowns do: the next whose
+/// words start with the keys typed within a second of each other, case
+/// ignored, a letter typed again the next that starts with it
+/// (`dvui.TypeAhead`), from the one `InitOptions.selected_index` names.  Of
+/// `count` choices, in the order they are added; `context.words(i)` gives the
+/// words of choice `i`, or null for one the keys can't reach, as one disabled
+/// (`dvui.TypeAhead.Words` for a slice of words).  Null where no key reached
+/// one, and while the dropdown is open, where the keys reach the items whose
+/// `MenuItemWidget.InitOptions.type_ahead` are their words, as `addChoiceLabel`
+/// gives them.
+///
+/// Call it after `init` and before `dropped`.
+pub fn typed(self: *DropdownWidget, count: usize, context: anytype) ?usize {
+    if (self.drop != null) return null;
+    var picked: ?usize = null;
+    for (dvui.events()) |*e| {
+        if (!dvui.eventMatchSimple(e, self.menuItem.data())) continue;
+        const key = TypeAhead.typedKey(e) orelse continue;
+        if (e.evt == .key and e.evt.key.mod.alt()) continue;
+        const search = TypeAhead.typed(self.data().id, key);
+        const current = picked orelse self.init_options.selected_index;
+        if (search.pick(count, current, context)) |i| picked = i;
+        e.handle(@src(), self.menuItem.data());
+    }
+    if (picked != null) dvui.refresh(null, @src(), self.data().id);
+    return picked;
+}
+
 pub fn addChoiceLabel(self: *DropdownWidget, label_text: []const u8) bool {
-    var mi = self.addChoice();
+    var mi = self.addChoiceOptions(.{ .type_ahead = label_text });
     defer mi.deinit();
 
     dvui.labelNoFmt(@src(), label_text, .{}, mi.data().options.strip().override(mi.style()));
@@ -228,6 +258,12 @@ pub fn addChoiceLabel(self: *DropdownWidget, label_text: []const u8) bool {
 }
 
 pub fn addChoice(self: *DropdownWidget) *MenuItemWidget {
+    return self.addChoiceOptions(.{});
+}
+
+/// A choice as `addChoice` adds it, with the item's options `item_opts`: its
+/// `type_ahead`, the words the keys typed reach while the dropdown is open.
+pub fn addChoiceOptions(self: *DropdownWidget, item_opts: MenuItemWidget.InitOptions) *MenuItemWidget {
     // record how far down in our parent we would be
     if (self.drop_mi_id) |mid| {
         if (dvui.minSizeGet(mid)) |ms| {
@@ -235,7 +271,7 @@ pub fn addChoice(self: *DropdownWidget) *MenuItemWidget {
         }
     }
 
-    self.drop_mi.init(@src(), .{}, self.options.styleOnly().override(.{
+    self.drop_mi.init(@src(), item_opts, self.options.styleOnly().override(.{
         .role = .list_item,
         .label = .{ .label_widget = .next },
         .id_extra = self.drop_mi_index,
@@ -283,9 +319,103 @@ const MenuWidget = dvui.MenuWidget;
 const MenuItemWidget = dvui.MenuItemWidget;
 const FloatingMenuWidget = dvui.FloatingMenuWidget;
 const LabelWidget = dvui.LabelWidget;
+const TypeAhead = dvui.TypeAhead;
 const std = @import("std");
 const dvui = @import("../dvui.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
+}
+
+const TestTyped = struct {
+    var choice: usize = 0;
+    const entries: []const []const u8 = &.{ "Apache", "BSD", "BSD Zero", "MIT", "Älter" };
+
+    fn frame() !dvui.App.Result {
+        _ = dvui.dropdown(@src(), entries, .{ .choice = &choice }, .{}, .{ .tag = "dd" });
+        _ = dvui.button(@src(), "other", .{}, .{ .tag = "other" });
+        return .ok;
+    }
+
+    fn key(code: dvui.enums.Key, mod: dvui.enums.Mod) !void {
+        try dvui.testing.pressKey(code, mod);
+        try dvui.testing.settle(frame);
+    }
+
+    /// Lets more than `TypeAhead.timeout_ns` pass, a frame at a time.
+    fn pause() !void {
+        const until = dvui.frameTimeNS() + TypeAhead.timeout_ns;
+        while (dvui.frameTimeNS() <= until) _ = try dvui.testing.step(frame);
+    }
+
+    /// Gives the dropdown the focus, closed, with `at` chosen.
+    fn start(at: usize) !void {
+        choice = at;
+        try dvui.testing.settle(frame);
+        try key(.tab, .none);
+        try std.testing.expect(dvui.focusedWidgetId() != null);
+    }
+
+    fn open() bool {
+        return dvui.currentWindow().subwindows.stack.items.len > 1;
+    }
+};
+
+test "a key typed in a closed dropdown chooses the next entry that starts with it, at once" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    try TestTyped.start(0);
+
+    try TestTyped.key(.b, .none);
+    try std.testing.expectEqual(@as(usize, 1), TestTyped.choice);
+    try std.testing.expect(!TestTyped.open());
+    // the letter again, the next that starts with it, and from the first past the last
+    try TestTyped.key(.b, .none);
+    try std.testing.expectEqual(@as(usize, 2), TestTyped.choice);
+    try TestTyped.key(.b, .none);
+    try std.testing.expectEqual(@as(usize, 1), TestTyped.choice);
+    try TestTyped.pause();
+    try TestTyped.key(.m, .none);
+    try std.testing.expectEqual(@as(usize, 3), TestTyped.choice);
+    // the keys within a second of each other are one search, case ignored
+    try TestTyped.pause();
+    try TestTyped.key(.b, .lshift);
+    try TestTyped.key(.s, .none);
+    try TestTyped.key(.d, .none);
+    try std.testing.expectEqual(@as(usize, 1), TestTyped.choice);
+    // a search that reaches none leaves the choice
+    try TestTyped.key(.q, .none);
+    try std.testing.expectEqual(@as(usize, 1), TestTyped.choice);
+    // a letter beyond ASCII, as a text
+    try TestTyped.pause();
+    try dvui.testing.writeText("ä");
+    try dvui.testing.settle(TestTyped.frame);
+    try std.testing.expectEqual(@as(usize, 4), TestTyped.choice);
+    try std.testing.expect(!TestTyped.open());
+}
+
+test "a key typed in an open dropdown moves the highlight, and Enter chooses" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    try TestTyped.start(0);
+    try dvui.testing.moveTo("dd");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(TestTyped.frame);
+    try std.testing.expect(TestTyped.open());
+
+    try TestTyped.key(.b, .none);
+    try TestTyped.key(.b, .none);
+    try std.testing.expectEqual(@as(usize, 0), TestTyped.choice);
+    try std.testing.expect(TestTyped.open());
+    try TestTyped.key(.enter, .none);
+    try std.testing.expectEqual(@as(usize, 2), TestTyped.choice);
+    try std.testing.expect(!TestTyped.open());
+
+    try dvui.testing.moveTo("dd");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(TestTyped.frame);
+    try TestTyped.pause();
+    try TestTyped.key(.m, .none);
+    try TestTyped.key(.enter, .none);
+    try std.testing.expectEqual(@as(usize, 3), TestTyped.choice);
 }

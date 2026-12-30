@@ -11,6 +11,7 @@ const Widget = dvui.Widget;
 const WidgetData = dvui.WidgetData;
 const BoxWidget = dvui.BoxWidget;
 const AccessKit = dvui.AccessKit;
+const TypeAhead = dvui.TypeAhead;
 
 const enums = dvui.enums;
 
@@ -75,16 +76,21 @@ pub const InitOptions = struct {
 /// as it was drawn this frame.  See `MenuItemWidget.InitOptions.access_key` and
 /// `MenuItemWidget.InitOptions.type_ahead`.
 pub const AccessKeyItem = struct {
-    /// The key, an ASCII letter in lower case or another character.
+    /// The key, a character with its case folded (`TypeAhead.fold`): the
+    /// access key, or the first character of the words.
     key: u21,
     id: dvui.Id,
     submenu: bool,
     kind: Kind = .access_key,
+    /// The item's words, for `.type_ahead`.
+    words: []const u8 = "",
+    /// Whether the item is disabled, which a search passes over.
+    disabled: bool = false,
 
     pub const Kind = enum {
         /// The item's access key.
         access_key,
-        /// The first character of the item's words.
+        /// The item's words, which the keys typed reach.
         type_ahead,
     };
 };
@@ -167,6 +173,7 @@ pub fn init(self: *MenuWidget, src: std.builtin.SourceLocation, init_opts: InitO
     _ = dvui.dataGet(null, self.wd.id, "_prev_focus", ?dvui.Id);
 
     if (dvui.dataGet(null, self.wd.id, "_mouse_mode", bool)) |mouse_mode| self.mouse_mode = mouse_mode;
+    TypeAhead.keep(self.wd.id);
 
     dvui.parentSet(self.widget());
     self.parentMenu = menuSet(self);
@@ -245,44 +252,10 @@ fn focusBack(id: dvui.Id, subwindow: dvui.Id) void {
 
 pub fn accessKeyAdd(self: *MenuWidget, item: AccessKeyItem) void {
     var it = item;
-    it.key = fold(it.key);
+    it.key = TypeAhead.fold(it.key);
     self.access_keys.append(dvui.currentWindow().arena(), it) catch |err| {
         dvui.logError(@src(), err, "Menu {x} could not keep an access key", .{self.data().id});
     };
-}
-
-/// An ASCII letter in lower case, any other character as it is.
-fn fold(key: u21) u21 {
-    return if (key < 128) std.ascii.toLower(@intCast(key)) else key;
-}
-
-/// The access key an event types: the letter or digit of a key, in lower
-/// case, or the one character of a text that is not ASCII.  A key with
-/// Control, Command or AltGr types none.
-pub fn typedKey(e: *const Event) ?u21 {
-    switch (e.evt) {
-        .key => |ke| {
-            if (ke.action != .down) return null;
-            if (ke.mod.control() or ke.mod.command() or ke.mod.has(.altgr)) return null;
-            const n: u21 = @backingInt(ke.code);
-            if (n <= @backingInt(enums.Key.z)) return 'a' + n;
-            const zero: u21 = @backingInt(enums.Key.zero);
-            if (n >= zero and n <= @backingInt(enums.Key.nine)) return '0' + (n - zero);
-            return null;
-        },
-        .text => |te| {
-            const txt = switch (te.action) {
-                .value => |v| v.txt,
-                .selection => return null,
-            };
-            const mod = dvui.currentWindow().modifiers;
-            if (mod.control() or mod.command() or mod.has(.altgr)) return null;
-            const len = std.unicode.utf8ByteSequenceLength(if (txt.len > 0) txt[0] else return null) catch return null;
-            if (len != txt.len or len == 1) return null;
-            return std.unicode.utf8Decode(txt) catch null;
-        },
-        else => return null,
-    }
 }
 
 /// Whether the event is typed with Alt held.
@@ -300,16 +273,31 @@ pub const Picked = enum { none, focused, submenu, item };
 /// subwindow `subwindow` and is picked: its submenu opens, which the caller
 /// does, or it is activated in the next frame.  Where several have the key,
 /// the next of them after the focused one gets the focus and none is picked.
-/// Where no item has the key as its access key and `type_ahead` is true, the
-/// next item whose words start with it gets the focus, and none is picked.
-pub fn accessKey(items: []const AccessKeyItem, key: u21, type_ahead: bool, subwindow: dvui.Id, event_num: u16) Picked {
+/// Where no item has the key as its access key and `type_ahead` names the id
+/// that keeps a search (`TypeAhead`), the key extends that search, and the item
+/// it reaches gets the focus, and none is picked: the next whose words start
+/// with the keys typed within `TypeAhead.timeout_ns`, a disabled one passed over.
+pub fn accessKey(
+    items: []const AccessKeyItem,
+    key: u21,
+    type_ahead: ?dvui.Id,
+    subwindow: dvui.Id,
+    event_num: u16,
+) Picked {
     const found = nextWithKey(items, key, .access_key, subwindow) orelse {
-        if (!type_ahead) return .none;
-        const reached = nextWithKey(items, key, .type_ahead, subwindow) orelse return .none;
+        const search_id = type_ahead orelse return .none;
+        const search = TypeAhead.typed(search_id, key);
+        const cw = dvui.currentWindow();
+        const focused = if (cw.subwindows.get(subwindow)) |sw| sw.focused_widget_id else null;
+        const at_focus = for (items, 0..) |it, i| {
+            if (it.kind == .type_ahead and focused != null and it.id == focused.?) break i;
+        } else null;
+        const reached = search.pick(items.len, at_focus, Reachable{ .items = items }) orelse return .none;
         dvui.focusSubwindow(subwindow, event_num);
-        dvui.focusWidget(reached.item.id, subwindow, event_num);
+        dvui.focusWidget(items[reached].id, subwindow, event_num);
         return .focused;
     };
+    if (type_ahead) |search_id| TypeAhead.end(search_id);
     const target = found.item;
     dvui.focusSubwindow(subwindow, event_num);
     if (found.count > 1) {
@@ -322,6 +310,16 @@ pub fn accessKey(items: []const AccessKeyItem, key: u21, type_ahead: bool, subwi
     dvui.refresh(null, @src(), target.id);
     return .item;
 }
+
+/// The items a search of `TypeAhead` reaches: those of their words, not disabled.
+const Reachable = struct {
+    items: []const AccessKeyItem,
+
+    pub fn words(self: Reachable, i: usize) ?[]const u8 {
+        const it = self.items[i];
+        return if (it.kind == .type_ahead and !it.disabled) it.words else null;
+    }
+};
 
 /// The item of `items` of `kind` with the key `key` that is next after the one
 /// with the focus of `subwindow`, or the first, and how many have the key.
@@ -374,9 +372,9 @@ pub fn barKey(bar: Bar, e: *Event, alt_tap: bool) bool {
         return true;
     }
     if (!withAlt(e)) return false;
-    const key = typedKey(e) orelse return false;
+    const key = TypeAhead.typedKey(e) orelse return false;
     if (!active) remember(bar);
-    switch (accessKey(bar.items, key, false, bar.subwindow, e.num)) {
+    switch (accessKey(bar.items, key, null, bar.subwindow, e.num)) {
         .none => {
             if (!active) dvui.dataRemove(null, bar.id, "_prev_focus");
             return false;
@@ -466,8 +464,9 @@ pub fn processEventsAfter(self: *MenuWidget) void {
         // an access key: alone or with Alt in a floating menu that walks as a
         // menu or a menu bar, with Alt in another menu
         const alone = (self.floating() and self.init_opts.keyboard_nav == .menu) or self.init_opts.menu_bar;
-        if (typedKey(e)) |key| if (alone or withAlt(e)) {
-            switch (accessKey(self.access_keys.items, key, alone and !withAlt(e), self.winId, e.num)) {
+        if (TypeAhead.typedKey(e)) |key| if (alone or withAlt(e)) {
+            const search: ?dvui.Id = if (alone and !withAlt(e)) self.data().id else null;
+            switch (accessKey(self.access_keys.items, key, search, self.winId, e.num)) {
                 .none => {},
                 .submenu => {
                     e.handle(@src(), self.data());
@@ -1068,6 +1067,12 @@ const TestMarks = struct {
         try dvui.testing.settle(frame);
     }
 
+    /// Lets more than `TypeAhead.timeout_ns` pass, a frame at a time.
+    fn pause() !void {
+        const until = dvui.frameTimeNS() + TypeAhead.timeout_ns;
+        while (dvui.frameTimeNS() <= until) _ = try dvui.testing.step(frame);
+    }
+
     /// How far the label tagged `label_tag` starts right of its item `tag`.
     fn indent(tag: []const u8, label_tag: []const u8) !f32 {
         return (try dvui.testing.tagGet(label_tag)).rect.x - (try dvui.testing.tagGet(tag)).rect.x;
@@ -1113,10 +1118,28 @@ test "a letter typed in a menu reaches the next item whose words start with it, 
     try dvui.testing.expectFocused("date");
     try TestMarks.key(.s, .none);
     try dvui.testing.expectFocused("hidden");
+    try TestMarks.pause();
     try TestMarks.key(.n, .none);
     try dvui.testing.expectFocused("new");
     try std.testing.expect(TestMarks.picked == null);
     try std.testing.expect(TestBar.shown("new"));
+
+    // the keys within a second of each other are one search
+    try TestMarks.pause();
+    try TestMarks.key(.s, .none);
+    try dvui.testing.expectFocused("hidden");
+    try TestMarks.key(.o, .none);
+    try dvui.testing.expectFocused("name");
+    // a disabled item is passed over
+    try TestMarks.pause();
+    try TestMarks.key(.e, .none);
+    try dvui.testing.expectFocused("name");
+    // a search that reaches none leaves the focus where it is
+    try TestMarks.key(.x, .none);
+    try dvui.testing.expectFocused("name");
+    try TestMarks.pause();
+    try TestMarks.key(.n, .none);
+    try dvui.testing.expectFocused("new");
 
     // with Alt, a letter is an access key alone
     try TestMarks.key(.s, .lalt);
@@ -1134,8 +1157,9 @@ test "a disabled item acts neither by a key nor by a click, and shows its reason
     const cw = dvui.currentWindow();
     const menu_open = cw.subwindows.stack.items.len;
 
-    // the keys reach it and show its reason, the pointer away
-    try TestMarks.key(.e, .none);
+    // the arrows reach it and show its reason, the pointer away
+    const export_id = (try dvui.testing.tagGet("export")).id;
+    for (0..6) |_| if (dvui.focusedWidgetId() != export_id) try TestMarks.key(.down, .none);
     try dvui.testing.expectFocused("export");
     try std.testing.expectEqual(menu_open + 1, cw.subwindows.stack.items.len);
     try TestMarks.key(.up, .none);
