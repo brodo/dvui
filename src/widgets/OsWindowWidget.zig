@@ -139,6 +139,7 @@ pub fn init(
             .theme = dvui_win_opts.theme orelse cw.theme,
             .button_order = dvui_win_opts.button_order orelse cw.button_order,
             .focus_ring = dvui_win_opts.focus_ring orelse cw.focus_ring,
+            .caret_blink = dvui_win_opts.caret_blink orelse cw.caret_blink,
             // Do not grab the parent's one, because closing a child window is not the same as
             // quitting the application. User should explicitly use the same open_flag for this behavior.
             .open_flag = dvui_win_opts.open_flag,
