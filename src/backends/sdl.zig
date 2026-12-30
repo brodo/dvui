@@ -1185,6 +1185,10 @@ pub fn preferredColorScheme(_: *SDLBackend) ?dvui.enums.ColorScheme {
     return null;
 }
 
+pub fn hasFocus(self: *SDLBackend) bool {
+    return c.SDL_GetWindowFlags(self.window) & c.SDL_WINDOW_INPUT_FOCUS != 0;
+}
+
 pub fn prefersReducedMotion(_: *@This()) bool {
     return false;
 }
@@ -2353,6 +2357,7 @@ pub fn addEvent(self: *SDLBackend, win: *dvui.Window, event: c.SDL_Event) !bool 
             if (self.log_events) {
                 log.debug("event FOCUS_GAINED", .{});
             }
+            win.systemFocusChanged(true);
             if (dvui.accesskit_enabled and builtin.os.tag == .linux) {
                 dvui.AccessKit.c.accesskit_unix_adapter_update_window_focus_state(win.accesskit.adapter, true);
             } else if (dvui.accesskit_enabled and builtin.os.tag == .macos) {
@@ -2367,6 +2372,7 @@ pub fn addEvent(self: *SDLBackend, win: *dvui.Window, event: c.SDL_Event) !bool 
             if (self.log_events) {
                 log.debug("event FOCUS_LOST", .{});
             }
+            win.systemFocusChanged(false);
             if (dvui.accesskit_enabled and builtin.os.tag == .linux) {
                 dvui.AccessKit.c.accesskit_unix_adapter_update_window_focus_state(win.accesskit.adapter, false);
             } else if (dvui.accesskit_enabled and builtin.os.tag == .macos) {

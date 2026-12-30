@@ -881,6 +881,11 @@ pub fn preferredColorScheme(_: *WebBackend) ?dvui.enums.ColorScheme {
     };
 }
 
+/// Not told: it says it has the focus.
+pub fn hasFocus(_: *WebBackend) bool {
+    return true;
+}
+
 pub fn prefersReducedMotion(_: *WebBackend) bool {
     return switch (wasm.wasm_prefers_reduced_motion()) {
         1 => true,

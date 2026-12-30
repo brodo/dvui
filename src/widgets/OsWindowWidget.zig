@@ -152,6 +152,8 @@ pub fn init(
         new_dvui_win.clipboard = cw.clipboard;
         // A window that takes the parent's theme follows the system as the parent does.
         new_dvui_win.system_color_scheme = cw.system_color_scheme;
+        // A program that overrides the system's focus does so for its new windows too.
+        new_dvui_win.system_focus_override = cw.system_focus_override;
         new_dvui_win.follow_color_scheme = dvui_win_opts.follow_color_scheme orelse
             (cw.follow_color_scheme and dvui_win_opts.theme == null);
         win_maybe.value_ptr.* = .{ .backend = new_backend, .dvui_win = new_dvui_win };

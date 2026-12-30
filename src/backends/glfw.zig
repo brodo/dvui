@@ -242,6 +242,11 @@ pub fn preferredColorScheme(_: *@This()) ?dvui.enums.ColorScheme {
     return null;
 }
 
+/// Not told: it says it has the focus.
+pub fn hasFocus(_: *@This()) bool {
+    return true;
+}
+
 pub fn prefersReducedMotion(_: *@This()) bool {
     return false;
 }

@@ -228,6 +228,11 @@ pub fn preferredColorScheme(_: *ProxyBackend) ?dvui.enums.ColorScheme {
     };
 }
 
+/// The bridge doesn't tell: it says it has the focus.
+pub fn hasFocus(_: *ProxyBackend) bool {
+    return true;
+}
+
 pub fn prefersReducedMotion(_: *ProxyBackend) bool {
     const b = bridgeGeneric() catch return false;
     return b.prefers_reduced_motion(bridgeCtx(b)) != 0;

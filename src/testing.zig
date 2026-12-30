@@ -133,6 +133,9 @@ pub fn init(options: InitOptions) !Self {
     const window = try options.allocator.create(Window);
     window.* = try dvui.Window.init(@src(), options.allocator, backend.backend(), window_init_opts);
     window.fonts.system_fonts = options.system_fonts;
+    // A hidden window has no focus of the system's: a test says it has, and
+    // takes it with `Window.systemFocusChanged`.
+    window.system_focus = true;
 
     window.begin(0) catch unreachable;
 

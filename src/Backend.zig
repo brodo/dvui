@@ -298,6 +298,15 @@ pub fn preferredColorScheme(self: Backend) ?dvui.enums.ColorScheme {
     return self.impl.preferredColorScheme();
 }
 
+/// Whether the OS window has the system's keyboard focus; true where the
+/// backend can't tell.
+///
+/// A backend that is told when it changes calls `Window.systemFocusChanged`
+/// of the window it changed for.
+pub fn hasFocus(self: Backend) bool {
+    return self.impl.hasFocus();
+}
+
 /// Get the prefersReducedMotion if available
 pub fn prefersReducedMotion(self: Backend) bool {
     return self.impl.prefersReducedMotion();
