@@ -103,6 +103,23 @@ test CaretBlink {
     try std.testing.expectEqual(CaretBlink.State{ .shown = false, .next_ns = 500 * ms }, on.at(100_500 * ms));
 }
 
+/// When the pointer shows a tooltip and how long it stays, by
+/// `Window.tooltip_rest`: once the pointer rested in the tooltip's
+/// `active_rect` for `rest_ms`, a move there before it shows starting the wait
+/// again, or for `next_ms` where the pointer comes from a tooltip that showed
+/// in the last `rest_ms`; and taken away `stay_ms` after it showed, until the
+/// pointer leaves and comes back.  Win32 gives these times as a tooltip
+/// control's `TTDT_INITIAL`, `TTDT_RESHOW` and `TTDT_AUTOPOP`, by default the
+/// double-click time, a fifth of it and ten times it.
+pub const TooltipRest = struct {
+    /// Milliseconds the pointer rests before a tooltip shows.
+    rest_ms: u32,
+    /// Milliseconds it rests where it comes from a tooltip shown.
+    next_ms: u32,
+    /// Milliseconds a tooltip stays, `null` where it stays while the pointer does.
+    stay_ms: ?u32 = null,
+};
+
 /// Set by backend through `Window.addEventMouseWheel`.  Usually a best-effort
 /// guess from scroll deltas (smooth trackpad-style vs discrete wheel ticks).
 /// See `dvui.mouseType`.

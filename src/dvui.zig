@@ -4429,9 +4429,10 @@ pub fn context(src: std.builtin.SourceLocation, init_opts: ContextWidget.InitOpt
     return ret;
 }
 
-/// Show a floating text tooltip as long as the mouse is inside init_opts.active_rect,
-/// and while the keyboard's focus is on the widget init_opts.focus_id names, whose
-/// description for AccessKit the text is where it has none.
+/// Show a floating text tooltip once the mouse rested inside init_opts.active_rect
+/// (see `Window.tooltip_rest`), as long as it stays there, and while the keyboard's
+/// focus is on the widget init_opts.focus_id names, whose description for AccessKit
+/// the text is where it has none.
 ///
 /// Use init_opts.interactive = true to allow mouse interaction with the
 /// tooltip contents.

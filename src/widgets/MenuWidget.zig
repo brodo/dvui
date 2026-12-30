@@ -1175,14 +1175,15 @@ test "a disabled item acts neither by a key nor by a click, and shows its reason
     try std.testing.expect(TestMarks.picked == null);
     try std.testing.expect(TestBar.shown("export"));
 
-    // its tooltip is a subwindow of its own while the pointer rests on it
-    const hovered = cw.subwindows.stack.items.len;
+    // its tooltip is a subwindow of its own while the pointer rests on it,
+    // which the press took away until the pointer leaves and comes back
+    try std.testing.expectEqual(menu_open, cw.subwindows.stack.items.len);
     try dvui.testing.moveTo("new");
     try dvui.testing.settle(TestMarks.frame);
-    try std.testing.expectEqual(hovered - 1, cw.subwindows.stack.items.len);
+    try std.testing.expectEqual(menu_open, cw.subwindows.stack.items.len);
     try dvui.testing.moveTo("export");
     try dvui.testing.settle(TestMarks.frame);
-    try std.testing.expectEqual(hovered, cw.subwindows.stack.items.len);
+    try std.testing.expectEqual(menu_open + 1, cw.subwindows.stack.items.len);
 }
 
 const MenuItemWidget = dvui.MenuItemWidget;
