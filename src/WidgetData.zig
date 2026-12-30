@@ -287,9 +287,10 @@ pub fn focusBorder(self: *const WidgetData) void {
 }
 
 /// Draws the ring of the focus whatever `Window.focus_ring` says, as a text
-/// entry does.
+/// entry does; in an OS window without the system's focus it draws none, as
+/// `dvui.focusVisible` says.
 pub fn focusBorderAlways(self: *const WidgetData) void {
-    if (self.visible()) {
+    if (self.visible() and dvui.currentWindow().hasSystemFocus()) {
         const rs = self.borderRectScale();
         const thick = 2 * rs.s;
         const t = dvui.stateFade(self.id, "_focus_fade", true, dvui.hover_fade_secs);

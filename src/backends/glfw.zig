@@ -31,6 +31,7 @@ userCursorPosCallback: ?zglfw.CursorPosFn,
 userFramebufferSizeCallback: ?zglfw.FramebufferSizeFn,
 userScrollCallback: ?zglfw.ScrollFn,
 userCloseCallback: ?zglfw.WindowCloseFn,
+userFocusCallback: ?zglfw.WindowFocusFn,
 
 window: *zglfw.Window,
 paste_requested: bool = false,
@@ -55,6 +56,7 @@ const GlfwEvent = union(enum) {
     FrameBufferSizeFn: struct { *zglfw.Window, c_int, c_int },
     ScrollFn: struct { *zglfw.Window, f64, f64 },
     CloseFn: struct { *zglfw.Window },
+    FocusFn: struct { *zglfw.Window, zglfw.Bool },
 };
 
 pub const InitOptions = struct {
@@ -96,6 +98,7 @@ pub fn init(io: std.Io, gpa: std.mem.Allocator, window_: *anyopaque) @This() {
         .userFramebufferSizeCallback = window.setFramebufferSizeCallback(&glfwFramebufferSizeCallback),
         .userScrollCallback = window.setScrollCallback(&glfwScrollCallback),
         .userCloseCallback = window.setCloseCallback(&glfwCloseCallback),
+        .userFocusCallback = window.setFocusCallback(&glfwFocusCallback),
     };
 }
 
@@ -112,6 +115,8 @@ pub fn deinit(ctx: *@This()) void {
     _ = ctx.window.setCursorPosCallback(ctx.userCursorPosCallback);
     _ = ctx.window.setFramebufferSizeCallback(ctx.userFramebufferSizeCallback);
     _ = ctx.window.setScrollCallback(ctx.userScrollCallback);
+    _ = ctx.window.setCloseCallback(ctx.userCloseCallback);
+    _ = ctx.window.setFocusCallback(ctx.userFocusCallback);
 }
 
 pub fn begin(ctx: *@This(), arena: std.mem.Allocator) !void {
@@ -143,6 +148,7 @@ pub fn addAllEvents(_: *@This(), win: *dvui.Window) void {
                 .FrameBufferSizeFn => |v| handleFramebufferSizeEvent(win, v[0], v[1], v[2]),
                 .ScrollFn => |v| handleScrollEvent(win, v[0], v[1], v[2]),
                 .CloseFn => |v| handleCloseEvent(win, v[0]),
+                .FocusFn => |v| handleFocusEvent(win, v[0], v[1]),
             }
         }
         ev.clearRetainingCapacity();
@@ -242,9 +248,9 @@ pub fn preferredColorScheme(_: *@This()) ?dvui.enums.ColorScheme {
     return null;
 }
 
-/// Not told: it says it has the focus.
-pub fn hasFocus(_: *@This()) bool {
-    return true;
+/// Asks glfw; its focus callback calls `Window.systemFocusChanged` as it changes.
+pub fn hasFocus(ctx: *@This()) bool {
+    return ctx.window.getAttribute(.focused);
 }
 
 pub fn prefersReducedMotion(_: *@This()) bool {
@@ -661,6 +667,21 @@ fn handleCloseEvent(dvui_window: *dvui.Window, window: *zglfw.Window) void {
     };
     const ctx: *@This() = dvui_window.backend.impl;
     if (ctx.userCloseCallback) |callback| callback(window);
+}
+
+fn glfwFocusCallback(window: *zglfw.Window, focused: zglfw.Bool) callconv(.c) void {
+    if (events) |*ev| {
+        if (ev.items.len >= MAX_EVENT_BUFFER_SIZE)
+            return log.warn("Max event buffer size exceeded! Dropping event!", .{});
+        std.debug.assert(ev.capacity == MAX_EVENT_BUFFER_SIZE);
+        ev.appendAssumeCapacity(.{ .FocusFn = .{ window, focused } });
+    } else log.warn("Events are currently not implemented!", .{});
+}
+
+fn handleFocusEvent(dvui_window: *dvui.Window, window: *zglfw.Window, focused: zglfw.Bool) void {
+    dvui_window.systemFocusChanged(focused == zglfw.TRUE);
+    const ctx: *@This() = dvui_window.backend.impl;
+    if (ctx.userFocusCallback) |callback| callback(window, focused);
 }
 
 pub fn main(main_init: std.process.Init) !void {

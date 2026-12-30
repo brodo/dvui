@@ -602,9 +602,10 @@ pub fn preferredColorScheme(_: *RaylibBackend) ?dvui.enums.ColorScheme {
     return null;
 }
 
-/// Not told: it says it has the focus.
+/// Asks raylib, which `addAllEvents` does each frame to call
+/// `Window.systemFocusChanged` as it changes.
 pub fn hasFocus(_: *@This()) bool {
-    return true;
+    return c.IsWindowFocused();
 }
 
 pub fn prefersReducedMotion(_: *@This()) bool {
@@ -643,6 +644,9 @@ pub fn addAllEvents(self: *RaylibBackend, win: *dvui.Window) !bool {
         try win.addEventApp(.{ .action = .quit });
         added_event = true;
     }
+
+    // raylib says no change of the focus, only whether the window has it
+    win.systemFocusChanged(self.hasFocus());
 
     //check for key releases
     var iter = self.pressed_keys.iterator(.{});
