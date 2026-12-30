@@ -147,6 +147,9 @@ pub fn init(
             return error.OsWindowFailed;
         };
         new_dvui_win.is_primary = false;
+        // A clipboard of the parent's own is the child's too, so that the two copy and paste
+        // between each other, as with the system's.
+        new_dvui_win.clipboard = cw.clipboard;
         // A window that takes the parent's theme follows the system as the parent does.
         new_dvui_win.system_color_scheme = cw.system_color_scheme;
         new_dvui_win.follow_color_scheme = dvui_win_opts.follow_color_scheme orelse

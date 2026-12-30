@@ -1263,11 +1263,46 @@ pub fn refresh(win: ?*Window, src: std.builtin.SourceLocation, id: ?Id) void {
     }
 }
 
+/// A clipboard held in memory, which a window whose `Window.clipboard` points
+/// to it uses in place of the system's: for a program a script drives, which
+/// leaves the person's clipboard alone. Windows that share one copy and paste
+/// between each other.
+pub const Clipboard = struct {
+    gpa: std.mem.Allocator,
+    text: std.ArrayList(u8) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator) Clipboard {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(self: *Clipboard) void {
+        self.text.deinit(self.gpa);
+        self.* = undefined;
+    }
+
+    /// Replaces what it holds with `text`; an empty text leaves it empty.
+    pub fn set(self: *Clipboard, text: []const u8) std.mem.Allocator.Error!void {
+        self.text.clearRetainingCapacity();
+        try self.text.appendSlice(self.gpa, text);
+    }
+
+    /// Whether it holds text.
+    pub fn hasText(self: *const Clipboard) bool {
+        return self.text.items.len > 0;
+    }
+};
+
 /// Request clipboard contents be delivered as a text event in a later frame.
 ///
 /// Only valid between `Window.begin`and `Window.end`.
 pub fn clipboardPasteRequest() void {
     const cw = currentWindow();
+    if (cw.clipboard != null) {
+        // handled in Window.begin, of a frame that is drawn to take the text
+        cw.clipboard_paste_requested = true;
+        refresh(null, @src(), null);
+        return;
+    }
     cw.backend.clipboardPasteRequest() catch |err| {
         logError(@src(), err, "clipboardPasteRequest failed", .{});
     };
@@ -1282,14 +1317,108 @@ pub fn primarySelectionText() []const u8 {
     };
 }
 
+/// Whether the system clipboard holds text, told without reading it, as for
+/// a Paste that is enabled only then. True where the backend can't tell.
+///
+/// Only valid between `Window.begin`and `Window.end`.
+pub fn clipboardHasText() bool {
+    const cw = currentWindow();
+    if (cw.clipboard) |own| return own.hasText();
+    return cw.backend.clipboardHasText();
+}
+
 /// Set the textual content of the system clipboard.
 ///
 /// Only valid between `Window.begin`and `Window.end`.
 pub fn clipboardTextSet(text: []const u8) void {
     const cw = currentWindow();
+    if (cw.clipboard) |own| {
+        own.set(text) catch |err| logError(@src(), err, "Could not set clipboard text '{s}'", .{text});
+        return;
+    }
     cw.backend.clipboardTextSet(text) catch |err| {
         logError(@src(), err, "Could not set clipboard text '{s}'", .{text});
     };
+}
+
+test "the clipboard holds text once text is set, and none while empty" {
+    // the testing backend keeps a clipboard of its own; another backend's is
+    // the person's, which a test never touches
+    if (backend.kind != .testing) return error.SkipZigTest;
+    var t = try testing.init(.{});
+    defer t.deinit();
+
+    const Local = struct {
+        var set: ?[]const u8 = null;
+        var has_text = false;
+        fn frame() !App.Result {
+            if (set) |text| clipboardTextSet(text);
+            set = null;
+            has_text = clipboardHasText();
+            return .ok;
+        }
+    };
+
+    try testing.settle(Local.frame);
+    try std.testing.expect(!Local.has_text);
+    Local.set = "";
+    try testing.settle(Local.frame);
+    try std.testing.expect(!Local.has_text);
+    Local.set = "text";
+    try testing.settle(Local.frame);
+    try std.testing.expect(Local.has_text);
+}
+
+test "a window's own clipboard takes a copy and gives a paste, on every backend" {
+    // the backend's clipboard, the person's on SDL, is never touched
+    var t = try testing.init(.{});
+    defer t.deinit();
+    var own: Clipboard = .init(std.testing.allocator);
+    defer own.deinit();
+    currentWindow().clipboard = &own;
+
+    const Local = struct {
+        var text: []const u8 = "";
+        var has_text = false;
+        var command: enum { none, copy, paste } = .none;
+        fn frame() !App.Result {
+            var entry: TextEntryWidget = undefined;
+            entry.init(@src(), .{}, .{ .tag = "entry" });
+            defer entry.deinit();
+            switch (command) {
+                .none => {},
+                .copy => entry.copy(),
+                .paste => entry.paste(),
+            }
+            command = .none;
+            entry.processEvents();
+            entry.draw();
+            text = entry.textGet();
+            has_text = clipboardHasText();
+            return .ok;
+        }
+    };
+
+    try testing.settle(Local.frame);
+    try testing.pressKey(.tab, .none);
+    try testing.settle(Local.frame);
+    try testing.expectFocused("entry");
+    try std.testing.expect(!Local.has_text);
+
+    try testing.writeText("one");
+    try testing.settle(Local.frame);
+    try testing.pressKey(.a, .lcontrol);
+    try testing.settle(Local.frame);
+    Local.command = .copy;
+    try testing.settle(Local.frame);
+    try std.testing.expect(Local.has_text);
+    try std.testing.expectEqualStrings("one", own.text.items);
+
+    try testing.pressKey(.end, .none);
+    try testing.settle(Local.frame);
+    Local.command = .paste;
+    try testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("oneone", Local.text);
 }
 
 pub const OpenURLOptions = struct {

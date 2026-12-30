@@ -1142,6 +1142,10 @@ pub fn clipboardPasteRequest(self: *SDLBackend) !void {
     self.paste_requested = true; // handled in begin()
 }
 
+pub fn clipboardHasText(_: *SDLBackend) bool {
+    return if (sdl3) c.SDL_HasClipboardText() else c.SDL_HasClipboardText() == c.SDL_TRUE;
+}
+
 pub fn clipboardTextSet(self: *SDLBackend, text: []const u8) !void {
     if (text.len == 0) return;
     const c_text = try self.arena.dupeSentinel(u8, text, 0);

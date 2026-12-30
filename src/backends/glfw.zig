@@ -178,6 +178,11 @@ pub fn clipboardPasteRequest(ctx: *@This()) !void {
     ctx.paste_requested = true; // handled in begin()
 }
 
+/// GLFW tells whether the clipboard holds text only by reading it
+pub fn clipboardHasText(_: *@This()) bool {
+    return true;
+}
+
 /// Set clipboard content (text only)
 pub fn clipboardTextSet(ctx: *@This(), text: []const u8) !void {
     const textZ = try ctx.gpa.dupeSentinel(u8, text, 0);

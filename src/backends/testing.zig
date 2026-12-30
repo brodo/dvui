@@ -181,6 +181,12 @@ pub fn clipboardPasteRequest(self: *TestingBackend) !void {
     self.paste_requested = true; // handled in begin()
 }
 
+/// Whether the clipboard of the backend's own holds text
+pub fn clipboardHasText(self: *TestingBackend) bool {
+    const text = self.clipboard orelse return false;
+    return text.len > 0;
+}
+
 /// Set clipboard content (text only)
 pub fn clipboardTextSet(self: *TestingBackend, text: []const u8) std.mem.Allocator.Error!void {
     if (self.clipboard) |prev_text| {

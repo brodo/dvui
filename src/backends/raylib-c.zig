@@ -544,6 +544,11 @@ pub fn clipboardPasteRequest(self: *RaylibBackend) !void {
     self.paste_requested = true; // handled in begin()
 }
 
+/// raylib tells whether the clipboard holds text only by reading it
+pub fn clipboardHasText(_: *RaylibBackend) bool {
+    return true;
+}
+
 pub fn clipboardTextSet(self: *RaylibBackend, text: []const u8) !void {
     const c_text = try self.arena.dupeSentinel(u8, text, 0);
     defer self.arena.free(c_text);
