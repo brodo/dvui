@@ -3853,6 +3853,8 @@ pub const DropdownInitOptions = struct {
     placeholder: ?[]const u8 = null,
     // Can the user select a null value? (for nullable choices only)
     null_selectable: bool = true,
+    /// Whether the choice can't be changed now (`DropdownWidget.InitOptions.disabled`).
+    disabled: bool = false,
 };
 
 pub fn DropdownChoice(T: type) type {
@@ -3913,18 +3915,16 @@ pub fn dropdown(src: std.builtin.SourceLocation, entries: []const []const u8, ch
             null,
     };
 
+    var dd_opts: DropdownWidget.InitOptions = switch (choice) {
+        .choice => |ch| .{ .selected_index = ch.*, .label = entries[ch.*] },
+        .choice_nullable => |ch| if (ch.* == null)
+            .{ .placeholder = init_opts.placeholder orelse dropdown_placeholder_default }
+        else
+            .{ .selected_index = selected_index, .label = entries[ch.*.?] },
+    };
+    dd_opts.disabled = init_opts.disabled;
     var dd: dvui.DropdownWidget = undefined;
-    dd.init(
-        src,
-        switch (choice) {
-            .choice => |ch| .{ .selected_index = ch.*, .label = entries[ch.*] },
-            .choice_nullable => |ch| if (ch.* == null)
-                .{ .placeholder = init_opts.placeholder orelse dropdown_placeholder_default }
-            else
-                .{ .selected_index = selected_index, .label = entries[ch.*.?] },
-        },
-        opts,
-    );
+    dd.init(src, dd_opts, opts);
 
     var ret = false;
     const placeholder_item = choice == .choice_nullable and init_opts.null_selectable;
@@ -3984,18 +3984,16 @@ pub fn dropdownEnum(src: std.builtin.SourceLocation, T: type, choice: DropdownCh
             null,
     };
 
+    var dd_opts: DropdownWidget.InitOptions = switch (choice) {
+        .choice => |ch| .{ .selected_index = @backingInt(ch.*), .label = @tagName(ch.*) },
+        .choice_nullable => |ch| if (ch.* == null)
+            .{ .placeholder = init_opts.placeholder orelse dropdown_placeholder_default }
+        else
+            .{ .selected_index = selected_index, .label = @tagName(ch.*.?) },
+    };
+    dd_opts.disabled = init_opts.disabled;
     var dd: dvui.DropdownWidget = undefined;
-    dd.init(
-        src,
-        switch (choice) {
-            .choice => |ch| .{ .selected_index = @backingInt(ch.*), .label = @tagName(ch.*) },
-            .choice_nullable => |ch| if (ch.* == null)
-                .{ .placeholder = init_opts.placeholder orelse dropdown_placeholder_default }
-            else
-                .{ .selected_index = selected_index, .label = @tagName(ch.*.?) },
-        },
-        opts,
-    );
+    dd.init(src, dd_opts, opts);
     defer dd.deinit();
 
     var ret = false;
@@ -4058,19 +4056,36 @@ pub fn suggestion(te: *TextEntryWidget, init_opts: SuggestionInitOptions) *Sugge
     const src = @src();
     const button_id = dvui.parentGet().extendId(src, 0);
 
+    const disabled = te.init_opts.disabled;
     if (init_opts.button) {
-        if (dvui.buttonIcon(
+        const button_opts: Options = .{ .expand = .ratio, .margin = dvui.Rect.all(2), .gravity_x = 1.0, .tab_index = 0 };
+        if (disabled) {
+            // grayed, and taking no event, as its entry
+            const defaults = Options{ .padding = Rect.all(4), .label = .{ .text = "combobox_triangle" } };
+            var bw: ButtonWidget = undefined;
+            bw.init(src, .{ .grayed = true }, defaults.override(button_opts));
+            bw.drawBackground();
+            const icon_opts = button_opts.strip().override(bw.style()).override(.{
+                .gravity_x = 0.5,
+                .gravity_y = 0.5,
+                .expand = .ratio,
+                .role = .none,
+            });
+            icon(@src(), "combobox_triangle", entypo.chevron_small_down, .{}, icon_opts);
+            if (bw.data().accesskit_node()) |ak_node| AccessKit.nodeSetDisabled(ak_node);
+            bw.deinit();
+        } else if (dvui.buttonIcon(
             src,
             "combobox_triangle",
             entypo.chevron_small_down,
             .{},
             .{},
-            .{ .expand = .ratio, .margin = dvui.Rect.all(2), .gravity_x = 1.0, .tab_index = 0 },
+            button_opts,
         )) {
             button_clicked = true;
         }
 
-        if (button_id == dvui.focusedWidgetIdInCurrentSubwindow()) {
+        if (!disabled and button_id == dvui.focusedWidgetIdInCurrentSubwindow()) {
             dvui.focusWidget(te.data().id, null, null);
         }
     }
@@ -4084,6 +4099,11 @@ pub fn suggestion(te: *TextEntryWidget, init_opts: SuggestionInitOptions) *Sugge
     }, .{ .label = .{ .text = te.getText() }, .min_size_content = .{ .w = min_width }, .padding = .{}, .border = te.data().options.borderGet() });
     if (button_clicked) {
         if (sug.willOpen()) sug.close() else sug.open();
+    }
+    if (disabled) {
+        // a disabled entry opens no list, and one open closes
+        sug.menu.submenus_activated = false;
+        return sug;
     }
 
     // process events from textEntry
