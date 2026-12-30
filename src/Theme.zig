@@ -35,6 +35,25 @@ pub const Style = struct {
     border: ?Color = null,
 };
 
+/// Colors of selected text.  Any left null falls back as `selectionColors` says.
+pub const Selection = struct {
+    /// behind selected text while its widget has the focus
+    fill: ?Color = null,
+    /// of selected text while its widget has the focus
+    text: ?Color = null,
+    /// behind selected text while its widget lacks the focus
+    fill_unfocused: ?Color = null,
+    /// of selected text while its widget lacks the focus
+    text_unfocused: ?Color = null,
+
+    /// The colors `Selection` resolves to.
+    pub const Colors = struct {
+        fill: Color,
+        /// null: selected text keeps its own color
+        text: ?Color,
+    };
+};
+
 name: []const u8,
 
 /// widgets can use this if they need to adjust colors
@@ -45,6 +64,10 @@ focus: Color,
 
 /// color used to show selected text.  textLayout composites this color partially opaque under selected text.
 text_select: ?Color = null,
+
+/// colors of selected text in textLayout and textEntry, with and without the
+/// focus.  Unlike `text_select`, each is drawn as given.  See `selectionColors`.
+selection: Selection = .{},
 
 /// fill for .content Style, fallback for any Style without fill.  Example is background of textLayout and textEntry.
 fill: Color,
@@ -190,6 +213,36 @@ pub fn adjustColorForState(self: *const Theme, col: Color, ask: Options.ColorAsk
         .fill_press => if (self.dark) 20 else -20,
         else => return col,
     });
+}
+
+/// The colors of selected text, in a widget that has the focus or lacks it.
+///
+/// Without the focus each falls back to its color with the focus.  A fill
+/// left null is `text_select`, or the highlight fill, partially opaque; a text
+/// left null keeps the selected text's own color.
+pub fn selectionColors(self: *const Theme, focused: bool) Selection.Colors {
+    const sel = self.selection;
+    const fill = sel.fill orelse (self.text_select orelse self.color(.highlight, .fill)).opacity(0.75);
+    if (focused) return .{ .fill = fill, .text = sel.text };
+    return .{ .fill = sel.fill_unfocused orelse fill, .text = sel.text_unfocused orelse sel.text };
+}
+
+test selectionColors {
+    var theme = builtin.adwaita_light;
+    const tint = theme.text_select.?.opacity(0.75);
+    try std.testing.expectEqual(Selection.Colors{ .fill = tint, .text = null }, theme.selectionColors(true));
+    try std.testing.expectEqual(Selection.Colors{ .fill = tint, .text = null }, theme.selectionColors(false));
+
+    const focused: Selection.Colors = .{ .fill = Color.blue, .text = Color.white };
+    theme.selection = .{ .fill = Color.blue, .text = Color.white };
+    try std.testing.expectEqual(focused, theme.selectionColors(true));
+    try std.testing.expectEqual(focused, theme.selectionColors(false));
+
+    theme.selection.fill_unfocused = Color.gray;
+    theme.selection.text_unfocused = Color.black;
+    try std.testing.expectEqual(focused, theme.selectionColors(true));
+    const unfocused: Selection.Colors = .{ .fill = Color.gray, .text = Color.black };
+    try std.testing.expectEqual(unfocused, theme.selectionColors(false));
 }
 
 pub fn ninepatch(self: *const Theme, style_name: Style.Name, ask: Options.NinepatchAsk) ?*const dvui.Ninepatch {
