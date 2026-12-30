@@ -273,6 +273,12 @@ pub fn primarySelectionText(self: Backend) GenericError![]const u8 {
     return try self.impl.primarySelectionText();
 }
 
+/// Whether the clipboard holds text, told without reading it. A backend
+/// whose system can't tell answers true.
+pub fn clipboardHasText(self: Backend) bool {
+    return self.impl.clipboardHasText();
+}
+
 /// Set clipboard content (text only)
 pub fn clipboardTextSet(self: Backend, text: []const u8) GenericError!void {
     return self.impl.clipboardTextSet(text);

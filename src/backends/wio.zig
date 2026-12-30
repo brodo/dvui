@@ -117,6 +117,11 @@ pub fn clipboardPasteRequest(self: *@This()) !void {
     });
 }
 
+/// wio tells what the clipboard holds only in a paste's callback
+pub fn clipboardHasText(_: *@This()) bool {
+    return true;
+}
+
 pub fn clipboardTextSet(self: *@This(), text: []const u8) !void {
     self.window.setClipboardText(text);
 }

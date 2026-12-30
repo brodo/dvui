@@ -860,6 +860,11 @@ pub fn clipboardPasteRequest(_: *WebBackend) !void {
     wasm.wasm_clipboardPasteRequest();
 }
 
+/// The browser reads its clipboard only asynchronously, after asking
+pub fn clipboardHasText(_: *WebBackend) bool {
+    return true;
+}
+
 pub fn clipboardTextSet(_: *WebBackend, text: []const u8) !void {
     wasm.wasm_clipboardTextSet(text.ptr, text.len);
 }

@@ -108,6 +108,11 @@ pub fn clipboardPasteRequest(self: *PuglBackend) dvui.Backend.GenericError!void 
     self.view.paste() catch return error.BackendError;
 }
 
+/// pugl tells what the clipboard holds only in the DataOffer of a paste
+pub fn clipboardHasText(_: *PuglBackend) bool {
+    return true;
+}
+
 pub fn clipboardTextSet(self: *PuglBackend, text: []const u8) dvui.Backend.GenericError!void {
     self.view.setClipboard(u8, .general, "text/plain", text) catch return error.BackendError;
 }

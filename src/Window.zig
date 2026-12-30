@@ -206,6 +206,13 @@ captured_last_frame: [dvui.enums.Button.FINGERS]bool = @splat(false),
 /// not tied to an event use its slot.
 pointer_last: dvui.enums.Button = .none,
 
+/// Where set, the clipboard `dvui.clipboardTextSet`, `dvui.clipboardHasText`
+/// and `dvui.clipboardPasteRequest` use in place of the backend's.
+clipboard: ?*dvui.Clipboard = null,
+/// Set by `dvui.clipboardPasteRequest` on `clipboard`, whose text arrives as
+/// a text event in the next `begin`.
+clipboard_paste_requested: bool = false,
+
 gpa: std.mem.Allocator,
 _arena: std.heap.ArenaAllocator,
 _lifo_arena: std.heap.ArenaAllocator,
@@ -1703,6 +1710,13 @@ pub fn begin(
 
     // call this before we call any backend functions like pixelSize or windowSize
     try self.backend.begin(self.arena());
+
+    if (self.clipboard_paste_requested) {
+        self.clipboard_paste_requested = false;
+        if (self.clipboard) |own| if (own.hasText()) {
+            _ = try self.addEventText(.{ .text = own.text.items });
+        };
+    }
 
     self.rect_pixels = .fromSize(self.backend.pixelSize());
     dvui.clipSet(self.rect_pixels);

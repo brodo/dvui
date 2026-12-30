@@ -199,6 +199,11 @@ pub fn clipboardPasteRequest(_: *ProxyBackend) !void {
     b.clipboard_paste_request(bridgeCtx(b));
 }
 
+/// The bridge has no call that tells whether the clipboard holds text
+pub fn clipboardHasText(_: *ProxyBackend) bool {
+    return true;
+}
+
 pub fn clipboardTextSet(_: *ProxyBackend, text: []const u8) !void {
     const b = try bridgeGeneric();
     if (b.clipboard_text_set(bridgeCtx(b), text.ptr, text.len) == 0) {
