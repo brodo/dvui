@@ -334,8 +334,15 @@ const TestTyped = struct {
     fn frame() !dvui.App.Result {
         _ = dvui.dropdown(@src(), entries, .{ .choice = &choice }, .{}, .{ .tag = "dd" });
         _ = dvui.button(@src(), "other", .{}, .{ .tag = "other" });
+        for (dvui.events()) |*e| {
+            if (e.handled or e.evt != .key) continue;
+            if (e.evt.key.code == .escape and e.evt.key.action == .down) escapes += 1;
+        }
         return .ok;
     }
+
+    /// The presses of Escape that the window saw unhandled.
+    var escapes: usize = 0;
 
     fn key(code: dvui.enums.Key, mod: dvui.enums.Mod) !void {
         try dvui.testing.pressKey(code, mod);
@@ -351,6 +358,7 @@ const TestTyped = struct {
     /// Gives the dropdown the focus, closed, with `at` chosen.
     fn start(at: usize) !void {
         choice = at;
+        escapes = 0;
         try dvui.testing.settle(frame);
         try key(.tab, .none);
         try std.testing.expect(dvui.focusedWidgetId() != null);
@@ -392,6 +400,29 @@ test "a key typed in a closed dropdown chooses the next entry that starts with i
     try dvui.testing.settle(TestTyped.frame);
     try std.testing.expectEqual(@as(usize, 4), TestTyped.choice);
     try std.testing.expect(!TestTyped.open());
+}
+
+test "Escape closes an open dropdown, and is left to the window while it is closed" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    try TestTyped.start(1);
+
+    try TestTyped.key(.escape, .none);
+    try std.testing.expectEqual(@as(usize, 1), TestTyped.escapes);
+    try std.testing.expect(!TestTyped.open());
+
+    try dvui.testing.moveTo("dd");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(TestTyped.frame);
+    try std.testing.expect(TestTyped.open());
+    try TestTyped.key(.escape, .none);
+    try std.testing.expect(!TestTyped.open());
+    try std.testing.expectEqual(@as(usize, 1), TestTyped.escapes);
+    try std.testing.expectEqual(@as(usize, 1), TestTyped.choice);
+
+    // closed again, the next Escape is the window's
+    try TestTyped.key(.escape, .none);
+    try std.testing.expectEqual(@as(usize, 2), TestTyped.escapes);
 }
 
 test "a key typed in an open dropdown moves the highlight, and Enter chooses" {

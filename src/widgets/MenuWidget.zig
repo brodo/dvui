@@ -398,6 +398,15 @@ fn remember(bar: Bar) void {
     dvui.dataSet(null, bar.id, "_prev_focus", sw.focused_widget_id);
 }
 
+/// Whether Escape has something to close: a floating menu, a menu of this one
+/// that is open, or the focus the keyboard moved into it, which it gives back.
+/// A menu with nothing open, as a menu bar or a dropdown that is closed,
+/// leaves Escape to what holds it, as a dialog that closes with it.
+fn closesOnEscape(self: *MenuWidget) bool {
+    return self.floating() or self.submenus_activated or
+        dvui.dataGet(null, self.data().id, "_prev_focus", ?dvui.Id) != null;
+}
+
 pub fn floating(_: *MenuWidget) bool {
     return dvui.FloatingMenuWidget.currentGet() != null;
 }
@@ -484,7 +493,7 @@ pub fn processEventsAfter(self: *MenuWidget) void {
             .key => |ke| {
                 if (ke.action == .down or ke.action == .repeat) {
                     switch (ke.code) {
-                        .escape => {
+                        .escape => if (self.closesOnEscape()) {
                             e.handle(@src(), self.data());
                             self.close();
                         },
@@ -628,6 +637,7 @@ const TestBar = struct {
         entry.deinit();
         for (dvui.events()) |*e| {
             if (e.handled or e.evt != .key or e.evt.key.action != .down) continue;
+            if (e.evt.key.code == .escape) escapes += 1;
             for (window_binds) |name| {
                 if (!e.evt.key.matchBind(name)) continue;
                 e.handle(@src(), dvui.currentWindow().data());
@@ -643,6 +653,8 @@ const TestBar = struct {
         "test_f6", "test_f8", "test_d", "test_ctrl_n", "test_ctrl_shift_o", "test_ctrl_a", "test_ctrl_alt_e",
     };
     var reached: ?[]const u8 = null;
+    /// The presses of Escape that reached the window unhandled.
+    var escapes: usize = 0;
 
     fn bindForWindow() !void {
         const cw = dvui.currentWindow();
@@ -684,6 +696,7 @@ const TestBar = struct {
 
     fn start() !void {
         picked = null;
+        escapes = 0;
         try dvui.testing.settle(frame);
         dvui.focusWidget((try dvui.testing.tagGet("content")).id, null, null);
         try dvui.testing.settle(frame);
@@ -750,6 +763,46 @@ test "Alt with an access key opens a menu of the bar, a letter picks its item, t
     try TestBar.key(.f, .lcontrol);
     try std.testing.expect(!TestBar.shown("save"));
     try dvui.testing.expectFocused("content");
+}
+
+test "Escape closes an open menu of the bar and gives back the focus, and is left to the window with neither" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    defer TestBar.is_bar = true;
+
+    for ([_]bool{ true, false }) |is_bar| {
+        TestBar.is_bar = is_bar;
+        // with the focus outside the bar, Escape is the window's
+        try TestBar.start();
+        try TestBar.key(.escape, .none);
+        try std.testing.expectEqual(@as(usize, 1), TestBar.escapes);
+
+        // an open menu closes, and the Escape goes no further
+        try TestBar.start();
+        try dvui.testing.moveTo("file");
+        try dvui.testing.click(.left);
+        try dvui.testing.settle(TestBar.frame);
+        try std.testing.expect(TestBar.shown("save"));
+        try TestBar.key(.escape, .none);
+        try std.testing.expect(!TestBar.shown("save"));
+        try std.testing.expectEqual(@as(usize, 0), TestBar.escapes);
+
+        // the click left the focus on the bar, with no menu open: the
+        // window's
+        try dvui.testing.expectFocused("file");
+        try TestBar.key(.escape, .none);
+        try std.testing.expectEqual(@as(usize, 1), TestBar.escapes);
+        try dvui.testing.expectFocused("file");
+    }
+
+    // the focus F10 moved into the bar goes back, and the Escape no further
+    TestBar.is_bar = true;
+    try TestBar.start();
+    try TestBar.key(.f10, .none);
+    try dvui.testing.expectFocused("file");
+    try TestBar.key(.escape, .none);
+    try dvui.testing.expectFocused("content");
+    try std.testing.expectEqual(@as(usize, 0), TestBar.escapes);
 }
 
 test "a key two items of a menu have moves the focus between them and picks neither" {
