@@ -407,7 +407,7 @@ fn checkboxThreeStates() void {
     var hbox = dvui.box(@src(), .{ .dir = .horizontal }, .{});
     defer hbox.deinit();
 
-    if (dvui.checkboxState(@src(), &all, "Both", .{ .tag = "checkbox-both" })) {
+    if (dvui.checkboxState(@src(), &all, "Both", .{}, .{ .tag = "checkbox-both" })) {
         checkbox_items = @splat(all == .on);
         checkbox_clicked = all;
     }

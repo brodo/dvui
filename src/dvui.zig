@@ -5897,34 +5897,63 @@ pub const CheckState = enum {
     }
 };
 
+/// What a checkbox or a radio button is, beside the options of its look.
+pub const ChoiceInitOptions = struct {
+    /// Whether the choice can't be changed now: drawn grayed, as a grayed
+    /// button is, it takes neither a click nor the focus by Tab, and is told
+    /// to AccessKit as disabled.
+    disabled: bool = false,
+};
+
+/// `opts` with its text blended into its fill, as a grayed button's is, and
+/// its fill fixed, so that a mark drawn in the highlight style is grayed too.
+fn choiceGrayed(opts: Options) Options {
+    var grayed = opts;
+    grayed.color_fill = opts.color(.fill);
+    grayed.color_text = .{ .color = Color.average(opts.color(.text).toColor(), opts.color(.fill).toColor()) };
+    return grayed;
+}
+
 /// A checkbox of two states, on and off. Returns true if it was clicked.
 pub fn checkbox(src: std.builtin.SourceLocation, target: *bool, label_str: ?[]const u8, opts: Options) bool {
     var state: CheckState = .fromBool(target.*);
-    const ret = checkboxState(src, &state, label_str, opts);
+    const ret = checkboxState(src, &state, label_str, .{}, opts);
     target.* = state == .on;
     return ret;
 }
 
 /// A checkbox of three states: on, off and mixed. A click sets `target` to
 /// `target.clicked()` and returns true; the caller may then set it otherwise.
-pub fn checkboxState(src: std.builtin.SourceLocation, target: *CheckState, label_str: ?[]const u8, opts: Options) bool {
-    const options = checkbox_defaults.override(opts);
+pub fn checkboxState(
+    src: std.builtin.SourceLocation,
+    target: *CheckState,
+    label_str: ?[]const u8,
+    init_opts: ChoiceInitOptions,
+    opts: Options,
+) bool {
+    const defaulted = checkbox_defaults.override(opts);
+    const options = if (init_opts.disabled) choiceGrayed(defaulted) else defaulted;
     var ret = false;
 
     var b = box(src, .{ .dir = .horizontal }, options);
     defer b.deinit();
 
-    dvui.tabIndexSet(b.data().id, b.data().options.tab_index, b.data().rectScale().r);
-
     var hovered: bool = false;
-    if (dvui.clicked(b.data(), .{ .hovered = &hovered })) {
-        target.* = target.clicked();
-        ret = true;
+    if (!init_opts.disabled) {
+        dvui.tabIndexSet(b.data().id, b.data().options.tab_index, b.data().rectScale().r);
+        if (dvui.clicked(b.data(), .{ .hovered = &hovered })) {
+            target.* = target.clicked();
+            ret = true;
+        }
     }
 
     if (b.data().accesskit_node()) |ak_node| {
-        AccessKit.nodeAddAction(ak_node, AccessKit.Action.focus);
-        AccessKit.nodeAddAction(ak_node, AccessKit.Action.click);
+        if (init_opts.disabled) {
+            AccessKit.nodeSetDisabled(ak_node);
+        } else {
+            AccessKit.nodeAddAction(ak_node, AccessKit.Action.focus);
+            AccessKit.nodeAddAction(ak_node, AccessKit.Action.click);
+        }
         AccessKit.nodeSetToggled(ak_node, switch (target.*) {
             .off => AccessKit.Toggled.ak_false,
             .on => AccessKit.Toggled.ak_true,
@@ -6034,7 +6063,7 @@ test "a click on a checkbox turns off and mixed on, and on off" {
         fn frame() !dvui.App.Result {
             var col = dvui.box(@src(), .{}, .{});
             defer col.deinit();
-            if (dvui.checkboxState(@src(), &state, "three", .{ .tag = "three" })) clicks += 1;
+            if (dvui.checkboxState(@src(), &state, "three", .{}, .{ .tag = "three" })) clicks += 1;
             if (dvui.checkbox(@src(), &checked, "two", .{ .tag = "two" })) clicks += 1;
             return .ok;
         }
@@ -6059,6 +6088,45 @@ test "a click on a checkbox turns off and mixed on, and on off" {
     try std.testing.expectEqual(5, Temp.clicks);
 }
 
+test "a disabled checkbox or radio button takes neither a click nor the focus by Tab" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    const Temp = struct {
+        var state: CheckState = .off;
+        var clicks: u32 = 0;
+        fn frame() !dvui.App.Result {
+            var col = dvui.box(@src(), .{}, .{});
+            defer col.deinit();
+            if (dvui.radio(@src(), false, "before", .{ .tag = "before" })) clicks += 1;
+            if (dvui.checkboxState(@src(), &state, "box", .{ .disabled = true }, .{ .tag = "box" })) clicks += 1;
+            if (dvui.radioEx(@src(), false, "radio", .{ .disabled = true }, .{ .tag = "radio" })) clicks += 1;
+            if (dvui.radio(@src(), false, "after", .{ .tag = "after" })) clicks += 1;
+            return .ok;
+        }
+        fn clickOn(name: []const u8) !void {
+            try dvui.testing.moveTo(name);
+            try dvui.testing.click(.left);
+            try dvui.testing.settle(frame);
+        }
+    };
+
+    try dvui.testing.settle(Temp.frame);
+    try Temp.clickOn("box");
+    try Temp.clickOn("radio");
+    try std.testing.expectEqual(CheckState.off, Temp.state);
+    try std.testing.expectEqual(0, Temp.clicks);
+    try dvui.testing.expectNotFocused("box");
+    try dvui.testing.expectNotFocused("radio");
+
+    try Temp.clickOn("before");
+    try std.testing.expectEqual(1, Temp.clicks);
+    try dvui.testing.expectFocused("before");
+    try dvui.testing.pressKey(.tab, .none);
+    try dvui.testing.settle(Temp.frame);
+    try dvui.testing.expectFocused("after");
+}
+
 pub var radio_defaults: Options = .{
     .name = "Radio",
     .role = .radio_button,
@@ -6066,23 +6134,42 @@ pub var radio_defaults: Options = .{
     .padding = Rect.all(6),
 };
 
+/// A radio button, on where `active`. Returns true if it was clicked.
 pub fn radio(src: std.builtin.SourceLocation, active: bool, label_str: ?[]const u8, opts: Options) bool {
-    const options = radio_defaults.override(opts);
+    return radioEx(src, active, label_str, .{}, opts);
+}
+
+/// A radio button, on where `active`, disabled where `init_opts` says.
+/// Returns true if it was clicked.
+pub fn radioEx(
+    src: std.builtin.SourceLocation,
+    active: bool,
+    label_str: ?[]const u8,
+    init_opts: ChoiceInitOptions,
+    opts: Options,
+) bool {
+    const defaulted = radio_defaults.override(opts);
+    const options = if (init_opts.disabled) choiceGrayed(defaulted) else defaulted;
     var ret = false;
 
     var b = box(src, .{ .dir = .horizontal }, options);
     defer b.deinit();
 
-    dvui.tabIndexSet(b.data().id, b.data().options.tab_index, b.data().rectScale().r);
-
     var hovered: bool = false;
-    if (dvui.clicked(b.data(), .{ .hovered = &hovered })) {
-        ret = true;
+    if (!init_opts.disabled) {
+        dvui.tabIndexSet(b.data().id, b.data().options.tab_index, b.data().rectScale().r);
+        if (dvui.clicked(b.data(), .{ .hovered = &hovered })) {
+            ret = true;
+        }
     }
 
     if (b.data().accesskit_node()) |ak_node| {
-        AccessKit.nodeAddAction(ak_node, AccessKit.Action.focus);
-        AccessKit.nodeAddAction(ak_node, AccessKit.Action.click);
+        if (init_opts.disabled) {
+            AccessKit.nodeSetDisabled(ak_node);
+        } else {
+            AccessKit.nodeAddAction(ak_node, AccessKit.Action.focus);
+            AccessKit.nodeAddAction(ak_node, AccessKit.Action.click);
+        }
         AccessKit.nodeSetToggled(ak_node, if (active) AccessKit.Toggled.ak_true else AccessKit.Toggled.ak_false);
     }
 
