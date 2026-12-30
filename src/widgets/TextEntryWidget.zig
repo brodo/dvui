@@ -123,6 +123,8 @@ init_opts: InitOptions,
 text: []u8,
 len: usize,
 enter_pressed: bool = false, // not valid if multiline
+/// Whether `drawCursor` drew the caret this frame.
+caret_shown: bool = false,
 text_changed: bool = false,
 
 // see textChanged()
@@ -538,9 +540,41 @@ pub fn drawAfterText(self: *TextEntryWidget) void {
     }
 }
 
+/// A change of the caret this much before its time is taken as due, since the
+/// loop of a backend may wake a little early for the timer it was given.
+const caret_blink_slack_ns = 5 * std.time.ns_per_ms;
+
+/// Whether the caret is shown this frame, by `Window.caret_blink`: shown at
+/// once as the entry takes the focus and at each key, text or press of a
+/// pointer, and blinking from then.  Asks for a frame at its next change, by a
+/// timer, and for none between.
+pub fn caretShown(self: *TextEntryWidget) bool {
+    const cw = dvui.currentWindow();
+    const blink = cw.caret_blink orelse return true;
+    const id = self.data().id;
+    const now = cw.frame_time_ns;
+    var input = false;
+    for (dvui.events()) |*e| switch (e.evt) {
+        .key => |k| input = input or k.action != .up,
+        .text => input = true,
+        .mouse => |m| input = input or m.action == .press,
+        else => {},
+    };
+    const since = if (input) null else dvui.dataGet(null, id, "_caret_since", i128);
+    const from = since orelse now;
+    dvui.dataSet(null, id, "_caret_since", from);
+    const state = blink.at(now - from + caret_blink_slack_ns);
+    if (state.next_ns) |next| {
+        const micros = std.math.divCeil(i128, next, std.time.ns_per_us) catch unreachable;
+        dvui.timer(id.update("_caret"), @intCast(std.math.clamp(micros, 1, std.math.maxInt(i32))));
+    }
+    return state.shown;
+}
+
 pub fn drawCursor(self: *TextEntryWidget) void {
     var sel = self.textLayout.selectionGet(self.len);
-    if (sel.empty()) {
+    self.caret_shown = sel.empty() and self.caretShown();
+    if (self.caret_shown) {
         // the cursor can be slightly outside the textLayout clip
         dvui.clipSet(self.scrollClip);
 
@@ -1593,6 +1627,128 @@ pub fn deinit(self: *TextEntryWidget) void {
 
 test {
     @import("std").testing.refAllDecls(@This());
+}
+
+test "the caret blinks by Window.caret_blink, a frame at each change and none between" {
+    var t = try dvui.testing.init(.{ .window_init_opts = .{
+        .caret_blink = .{ .shown_ms = 500, .hidden_ms = 250, .stop_ms = 1600 },
+    } });
+    defer t.deinit();
+    // the fades of the focus end at once, so that the frames left are the caret's
+    dvui.reduce_motion = true;
+    defer dvui.reduce_motion = false;
+    const Local = struct {
+        var shown: ?bool = null;
+
+        fn frame() !dvui.App.Result {
+            var entry: TextEntryWidget = undefined;
+            entry.init(@src(), .{}, .{ .tag = "entry" });
+            defer entry.deinit();
+            entry.processEvents();
+            entry.draw();
+            shown = if (entry.data().id == dvui.focusedWidgetId()) entry.caret_shown else null;
+            return .ok;
+        }
+
+        /// The frames drawn as a backend's loop draws them, each at the time
+        /// the one before asked for, until one asks for none: the caret each
+        /// drew, and the milliseconds since the first when it was drawn. Of
+        /// the frames asked for at once, as the input's are, the last is
+        /// kept, and the caret is shown in the others.
+        fn frames(out: *std.ArrayList(Frame)) !void {
+            out.clearRetainingCapacity();
+            const cw = dvui.currentWindow();
+            const start = cw.frame_time_ns;
+            for (0..20) |_| {
+                _ = try frame();
+                const drawn = shown;
+                const at: u32 = @intCast(@divFloor(cw.frame_time_ns - start + ms / 2, ms));
+                const wait = try cw.end(.{});
+                // a frame asked for at once still moves the clock, as a loop's does
+                try cw.begin(cw.frame_time_ns + @as(i128, @max(1, wait orelse 0)) * std.time.ns_per_us);
+                if (wait == 0) {
+                    if (drawn) |d| try std.testing.expect(d);
+                    continue;
+                }
+                try out.appendBounded(.{ drawn, at });
+                if (wait == null) return;
+            }
+            return error.StillBlinking;
+        }
+        const Frame = struct { ?bool, u32 };
+        const ms = std.time.ns_per_ms;
+
+        fn click() !void {
+            const cw = dvui.currentWindow();
+            _ = try cw.addEventPointer(.{ .button = .left, .action = .press, .clicks = 1 });
+            _ = try cw.addEventPointer(.{ .button = .left, .action = .release, .clicks = 1 });
+        }
+
+        /// A frame, and the next `ns` later, whose caret `shown` holds.
+        fn after(ns: i128) !void {
+            const cw = dvui.currentWindow();
+            _ = try frame();
+            _ = try cw.end(.{});
+            try cw.begin(cw.frame_time_ns + ns);
+            _ = try frame();
+            _ = try cw.end(.{});
+            try cw.begin(cw.frame_time_ns + std.time.ns_per_us);
+        }
+    };
+    const ms = Local.ms;
+    var buffer: [20]Local.Frame = undefined;
+    var seen: std.ArrayList(Local.Frame) = .initBuffer(&buffer);
+
+    // without the focus there is no caret, and no frame is asked for
+    try dvui.testing.settle(Local.frame);
+    try Local.frames(&seen);
+    try std.testing.expectEqualSlices(Local.Frame, &.{.{ null, 0 }}, seen.items);
+
+    // the focus shows the caret at once, and it blinks from then: hidden at
+    // 500 ms, shown at 750, hidden at 1250, shown at 1500, and then for good,
+    // since it stops at 1600 before it would hide; a frame at each change and
+    // none between, each 5 ms early, as a loop may wake a little early
+    const blinking = [_]Local.Frame{
+        .{ true, 0 },
+        .{ false, 495 },
+        .{ true, 745 },
+        .{ false, 1245 },
+        .{ true, 1495 },
+    };
+    try dvui.testing.pressKey(.tab, .none);
+    try Local.frames(&seen);
+    try dvui.testing.expectFocused("entry");
+    try std.testing.expectEqualSlices(Local.Frame, &blinking, seen.items);
+
+    // a key typed shows it at once and it blinks again from then
+    try dvui.testing.writeText("a");
+    try Local.frames(&seen);
+    try std.testing.expectEqualSlices(Local.Frame, &blinking, seen.items);
+
+    // a click too, once it stopped and while it is hidden: each a click of
+    // its own, as the system counts it, not a double click, which selects
+    try dvui.testing.moveTo("entry");
+    try Local.click();
+    try Local.after(600 * ms);
+    try std.testing.expectEqual(false, Local.shown);
+    try Local.click();
+    try Local.frames(&seen);
+    try std.testing.expectEqualSlices(Local.Frame, &blinking, seen.items);
+
+    // without the focus it neither shows nor asks for a frame
+    try dvui.testing.writeText("b");
+    try Local.after(200 * ms);
+    try std.testing.expectEqual(true, Local.shown);
+    dvui.focusWidget(null, null, null);
+    try Local.frames(&seen);
+    try std.testing.expectEqualSlices(Local.Frame, &.{.{ null, 0 }}, seen.items);
+
+    // with no blink the caret is shown, and no frame is asked for
+    t.window.caret_blink = null;
+    try dvui.testing.pressKey(.tab, .none);
+    try Local.frames(&seen);
+    try dvui.testing.expectFocused("entry");
+    try std.testing.expectEqualSlices(Local.Frame, &.{.{ true, 0 }}, seen.items);
 }
 
 test "text internal" {

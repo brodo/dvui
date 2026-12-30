@@ -21,6 +21,76 @@ pub const AccessKeyUnderline = enum {
     always,
 };
 
+/// How the caret of a text entry blinks, by `Window.caret_blink`: shown, then
+/// hidden, from the moment it was last shown at once, which is when the entry
+/// takes the focus and at each key, text or press of a pointer after.  The
+/// systems give these times: Windows shows and hides the caret each for
+/// `GetCaretBlinkTime` and stops after the `CaretTimeout` of the registry;
+/// GTK shows it for two thirds of `cursor-blink-time`, hides it for a third,
+/// and stops after `cursor-blink-timeout`.
+pub const CaretBlink = struct {
+    /// Milliseconds the caret is shown in each blink.  Zero: it doesn't blink.
+    shown_ms: u32,
+    /// Milliseconds the caret is hidden in each blink.  Zero: it doesn't blink.
+    hidden_ms: u32,
+    /// Milliseconds after which the caret stops blinking and stays shown,
+    /// `null` where it blinks for as long as nothing else happens.  Zero: it
+    /// doesn't blink.
+    stop_ms: ?u32 = null,
+
+    pub const State = struct {
+        shown: bool,
+        /// Nanoseconds until the caret is next shown or hidden, `null` where
+        /// it stays as it is.
+        next_ns: ?i128,
+    };
+
+    /// The caret `elapsed_ns` after it was last shown at once.
+    pub fn at(self: CaretBlink, elapsed_ns: i128) State {
+        const steady: State = .{ .shown = true, .next_ns = null };
+        const shown_ns: i128 = @as(i128, self.shown_ms) * std.time.ns_per_ms;
+        const hidden_ns: i128 = @as(i128, self.hidden_ms) * std.time.ns_per_ms;
+        const stop_ns: ?i128 = if (self.stop_ms) |s| @as(i128, s) * std.time.ns_per_ms else null;
+        if (shown_ns == 0 or hidden_ns == 0 or stop_ns == 0) return steady;
+        const elapsed = @max(0, elapsed_ns);
+        if (stop_ns) |s| if (elapsed >= s) return steady;
+        const phase = @mod(elapsed, shown_ns + hidden_ns);
+        if (phase < shown_ns) {
+            const change = shown_ns - phase;
+            // it stops, shown, before it would hide
+            if (stop_ns) |s| if (elapsed + change >= s) return steady;
+            return .{ .shown = true, .next_ns = change };
+        }
+        var change = shown_ns + hidden_ns - phase;
+        if (stop_ns) |s| change = @min(change, s - elapsed);
+        return .{ .shown = false, .next_ns = change };
+    }
+};
+
+test CaretBlink {
+    const ms = std.time.ns_per_ms;
+    const blink: CaretBlink = .{ .shown_ms = 500, .hidden_ms = 250, .stop_ms = 1400 };
+    try std.testing.expectEqual(CaretBlink.State{ .shown = true, .next_ns = 500 * ms }, blink.at(0));
+    try std.testing.expectEqual(CaretBlink.State{ .shown = true, .next_ns = 100 * ms }, blink.at(400 * ms));
+    try std.testing.expectEqual(CaretBlink.State{ .shown = false, .next_ns = 250 * ms }, blink.at(500 * ms));
+    try std.testing.expectEqual(CaretBlink.State{ .shown = true, .next_ns = 500 * ms }, blink.at(750 * ms));
+    // hidden from 1250, shown for good at 1400, where it stops
+    try std.testing.expectEqual(CaretBlink.State{ .shown = false, .next_ns = 100 * ms }, blink.at(1300 * ms));
+    try std.testing.expectEqual(CaretBlink.State{ .shown = true, .next_ns = null }, blink.at(1400 * ms));
+    // where it would hide after the stop, it stays shown
+    const late: CaretBlink = .{ .shown_ms = 500, .hidden_ms = 500, .stop_ms = 1200 };
+    try std.testing.expectEqual(CaretBlink.State{ .shown = true, .next_ns = null }, late.at(1000 * ms));
+    // zero for any of its times: no blink
+    for ([_]CaretBlink{
+        .{ .shown_ms = 0, .hidden_ms = 500 },
+        .{ .shown_ms = 500, .hidden_ms = 0 },
+        .{ .shown_ms = 500, .hidden_ms = 500, .stop_ms = 0 },
+    }) |none| try std.testing.expectEqual(CaretBlink.State{ .shown = true, .next_ns = null }, none.at(700 * ms));
+    // with no stop it blinks on
+    const on: CaretBlink = .{ .shown_ms = 500, .hidden_ms = 500 };
+    try std.testing.expectEqual(CaretBlink.State{ .shown = false, .next_ns = 500 * ms }, on.at(100_500 * ms));
+}
+
 /// Set by backend through `Window.addEventMouseWheel`.  Usually a best-effort
 /// guess from scroll deltas (smooth trackpad-style vs discrete wheel ticks).
 /// See `dvui.mouseType`.

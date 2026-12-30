@@ -132,6 +132,10 @@ escape_taken: bool = false,
 /// When the access keys of menu items are underlined.  See
 /// `dvui.enums.AccessKeyUnderline` and `dvui.accessKeysShown`.
 access_key_underline: dvui.enums.AccessKeyUnderline = .alt,
+/// How the caret of a text entry blinks, `null` where it doesn't.  See
+/// `dvui.enums.CaretBlink`.  A text entry draws a frame at each change of its
+/// caret, by a timer, and none between.
+caret_blink: ?dvui.enums.CaretBlink = null,
 /// Whether the keyboard moved the focus into the menu bar, which shows the
 /// access keys until its menus close.
 access_keys_cued: bool = false,
@@ -303,6 +307,9 @@ pub const InitOptions = struct {
 
     /// `null` means `.alt`.
     access_key_underline: ?dvui.enums.AccessKeyUnderline = null,
+
+    /// `null` means the caret doesn't blink.
+    caret_blink: ?dvui.enums.CaretBlink = null,
 };
 
 pub fn init(
@@ -355,6 +362,7 @@ pub fn init(
         else => .cancel_ok,
     };
     self.access_key_underline = init_opts.access_key_underline orelse .alt;
+    self.caret_blink = init_opts.caret_blink;
 
     const kb = init_opts.keybinds orelse blk: {
         if (builtin.os.tag.isDarwin()) {
