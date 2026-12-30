@@ -4112,8 +4112,12 @@ pub fn suggestion(te: *TextEntryWidget, init_opts: SuggestionInitOptions) *Sugge
                     }
                 },
                 .escape => {
-                    e.handle(@src(), sug.menu.data());
-                    sug.close();
+                    // closed, Escape is left to what holds the entry, as a
+                    // dialog that closes with it
+                    if (sug.willOpen()) {
+                        e.handle(@src(), sug.menu.data());
+                        sug.close();
+                    }
                 },
                 .enter => {
                     if (sug.willOpen()) {
@@ -4123,11 +4127,9 @@ pub fn suggestion(te: *TextEntryWidget, init_opts: SuggestionInitOptions) *Sugge
                 },
                 else => {
                     if (sug.willOpen() and e.evt.key.action == .down) {
-                        if (e.evt.key.matchBind("next_widget")) {
-                            e.handle(@src(), sug.menu.data());
-                            sug.close();
-                        } else if (e.evt.key.matchBind("prev_widget")) {
-                            e.handle(@src(), sug.menu.data());
+                        if (e.evt.key.matchBind("next_widget") or e.evt.key.matchBind("prev_widget")) {
+                            // closes the list, and is left to the entry,
+                            // which moves the focus as it does with none
                             sug.close();
                         }
                     }

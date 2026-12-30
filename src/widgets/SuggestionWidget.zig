@@ -90,14 +90,23 @@ pub fn addChoiceLabel(self: *SuggestionWidget, label_str: []const u8) bool {
 }
 
 pub fn addChoice(self: *SuggestionWidget) *MenuItemWidget {
+    return self.addChoiceOptions(.{}, .{});
+}
+
+/// A choice as `addChoice` adds it, with the item's options: `item_opts`, of
+/// which `highlight_only` is always set, as the text entry keeps the focus,
+/// and `opts`, which override the item's own, as a `tag` or an `id_extra`.
+pub fn addChoiceOptions(self: *SuggestionWidget, item_opts: MenuItemWidget.InitOptions, opts: Options) *MenuItemWidget {
+    var init_opts = item_opts;
+    init_opts.highlight_only = true;
     self.drop_mi = @as(MenuItemWidget, undefined); // Must be a non-null value for the `.?` bellow
-    self.drop_mi.?.init(@src(), .{ .highlight_only = true }, .{
+    self.drop_mi.?.init(@src(), init_opts, (Options{
         .role = .list_item,
         .label = .{ .label_widget = .next },
         .id_extra = self.drop_mi_index,
         .expand = .horizontal,
         .padding = .{},
-    });
+    }).override(opts));
     self.drop_mi.?.processEvents();
     if (self.drop_mi.?.data().id == dvui.focusedWidgetId()) {
         self.selected_index = self.drop_mi_index;
@@ -149,4 +158,102 @@ const dvui = @import("../dvui.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
+}
+
+const TestKeys = struct {
+    const entries: []const []const u8 = &.{ "one", "two" };
+    /// The presses of Escape no widget handled.
+    var escapes: usize = 0;
+
+    fn frame() !dvui.App.Result {
+        _ = dvui.button(@src(), "before", .{}, .{ .tag = "before" });
+        var te: dvui.TextEntryWidget = undefined;
+        te.init(@src(), .{}, .{ .tag = "te" });
+        const sug = dvui.suggestion(&te, .{ .open_on_focus = false, .open_on_text_change = false });
+        te.draw();
+        if (sug.dropped()) {
+            for (entries, 0..) |entry, i| {
+                var buf: [16]u8 = undefined;
+                const tag = std.fmt.bufPrint(&buf, "item.{d}", .{i}) catch unreachable;
+                const mi = sug.addChoiceOptions(.{}, .{ .tag = tag });
+                dvui.labelNoFmt(@src(), entry, .{}, .{});
+                mi.deinit();
+            }
+        }
+        sug.deinit();
+        te.deinit();
+        _ = dvui.button(@src(), "after", .{}, .{ .tag = "after" });
+        for (dvui.events()) |*e| {
+            if (e.handled or e.evt != .key) continue;
+            if (e.evt.key.code == .escape and e.evt.key.action == .down) escapes += 1;
+        }
+        return .ok;
+    }
+
+    fn key(code: dvui.enums.Key, mod: dvui.enums.Mod) !void {
+        try dvui.testing.pressKey(code, mod);
+        try dvui.testing.settle(frame);
+    }
+
+    /// Gives the entry the focus, its list closed.
+    fn start() !void {
+        escapes = 0;
+        try dvui.testing.settle(frame);
+        try dvui.testing.moveTo("te");
+        try dvui.testing.click(.left);
+        try dvui.testing.settle(frame);
+        try dvui.testing.expectFocused("te");
+        try std.testing.expect(!listOpen());
+    }
+
+    fn listOpen() bool {
+        return dvui.currentWindow().subwindows.stack.items.len > 1;
+    }
+};
+
+test "Escape closes an open list, and is left to the window while it is closed" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    try TestKeys.start();
+
+    try TestKeys.key(.escape, .none);
+    try std.testing.expectEqual(@as(usize, 1), TestKeys.escapes);
+
+    try TestKeys.key(.down, .none);
+    try std.testing.expect(TestKeys.listOpen());
+    try TestKeys.key(.escape, .none);
+    try std.testing.expect(!TestKeys.listOpen());
+    try std.testing.expectEqual(@as(usize, 1), TestKeys.escapes);
+    try dvui.testing.expectFocused("te");
+}
+
+test "Tab and Shift+Tab close an open list and move the focus as they do with none" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    try TestKeys.start();
+
+    try TestKeys.key(.down, .none);
+    try std.testing.expect(TestKeys.listOpen());
+    try TestKeys.key(.tab, .none);
+    try std.testing.expect(!TestKeys.listOpen());
+    try dvui.testing.expectFocused("after");
+
+    try TestKeys.key(.tab, .lshift);
+    try dvui.testing.expectFocused("te");
+    try TestKeys.key(.down, .none);
+    try std.testing.expect(TestKeys.listOpen());
+    try TestKeys.key(.tab, .lshift);
+    try std.testing.expect(!TestKeys.listOpen());
+    try dvui.testing.expectFocused("before");
+}
+
+test "the options of a choice reach its item" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    try TestKeys.start();
+
+    try TestKeys.key(.down, .none);
+    try std.testing.expect(TestKeys.listOpen());
+    try dvui.testing.expectVisible("item.0");
+    try dvui.testing.expectVisible("item.1");
 }
