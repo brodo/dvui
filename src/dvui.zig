@@ -247,6 +247,7 @@ pub fn releaseAllToken(token: data.Token) void {
 }
 
 pub const Dragging = @import("Dragging.zig");
+pub const TypeAhead = @import("TypeAhead.zig");
 /// See `Dragging.preStart`
 ///
 /// Only valid between `Window.begin`and `Window.end`.
@@ -3855,6 +3856,38 @@ pub fn DropdownChoice(T: type) type {
 }
 const dropdown_placeholder_default = "Select ...";
 
+/// The cases of the enum `T` in their order: their names, and their values.
+fn EnumCases(T: type) type {
+    const names = std.meta.fieldNames(T);
+    return struct {
+        const words: [names.len][]const u8 = blk: {
+            @setEvalBranchQuota(1000 + 10 * names.len);
+            var all: [names.len][]const u8 = undefined;
+            for (names, 0..) |f_name, at| all[at] = f_name;
+            break :blk all;
+        };
+        const values: [names.len]T = blk: {
+            @setEvalBranchQuota(1000 + 10 * names.len);
+            var all: [names.len]T = undefined;
+            for (names, 0..) |f_name, at| all[at] = @field(T, f_name);
+            break :blk all;
+        };
+    };
+}
+
+/// The words of the choices of `dropdown` and `dropdownEnum` for
+/// `DropdownWidget.typed`: the placeholder's item, first where there is one,
+/// is one the keys don't reach.
+const DropdownWords = struct {
+    entries: []const []const u8,
+    placeholder_item: bool,
+
+    pub fn words(self: DropdownWords, i: usize) ?[]const u8 {
+        if (self.placeholder_item) return if (i == 0) null else self.entries[i - 1];
+        return self.entries[i];
+    }
+};
+
 /// Show chosen entry, and click to display all entries in a floating menu.
 ///
 /// Returns true if any entry was selected (even the already chosen one).
@@ -3886,8 +3919,18 @@ pub fn dropdown(src: std.builtin.SourceLocation, entries: []const []const u8, ch
     );
 
     var ret = false;
+    const placeholder_item = choice == .choice_nullable and init_opts.null_selectable;
+    if (dd.typed(entries.len + @intFromBool(placeholder_item), DropdownWords{
+        .entries = entries,
+        .placeholder_item = placeholder_item,
+    })) |i| {
+        switch (choice) {
+            inline else => |ch| ch.* = i - @intFromBool(placeholder_item),
+        }
+        ret = true;
+    }
     if (dd.dropped()) {
-        if (choice == .choice_nullable and init_opts.null_selectable) {
+        if (placeholder_item) {
             var mi = dd.addChoice();
             defer mi.deinit();
             dvui.labelNoFmt(@src(), init_opts.placeholder orelse dropdown_placeholder_default, .{}, opts.strip().override(.{
@@ -3948,8 +3991,19 @@ pub fn dropdownEnum(src: std.builtin.SourceLocation, T: type, choice: DropdownCh
     defer dd.deinit();
 
     var ret = false;
+    const placeholder_item = choice == .choice_nullable and init_opts.null_selectable;
+    const cases = EnumCases(T);
+    if (dd.typed(cases.words.len + @intFromBool(placeholder_item), DropdownWords{
+        .entries = &cases.words,
+        .placeholder_item = placeholder_item,
+    })) |i| {
+        switch (choice) {
+            inline else => |ch| ch.* = cases.values[i - @intFromBool(placeholder_item)],
+        }
+        ret = true;
+    }
     if (dd.dropped()) {
-        if (choice == .choice_nullable and init_opts.null_selectable) {
+        if (placeholder_item) {
             var mi = dd.addChoice();
             defer mi.deinit();
             dvui.labelNoFmt(@src(), init_opts.placeholder orelse dropdown_placeholder_default, .{}, opts.strip().override(.{
@@ -4648,15 +4702,14 @@ pub fn accessKeysShown() bool {
 }
 
 /// The byte offsets of the access key `key` in `label_str`: its first
-/// character that is `key`, ASCII letters without regard to case.
+/// character that is `key`, without regard to case (`TypeAhead.fold`).
 pub fn accessKeyIndex(label_str: []const u8, key: u21) ?struct { start: usize, end: usize } {
-    const want = if (key < 128) std.ascii.toLower(@intCast(key)) else key;
+    const want = TypeAhead.fold(key);
     var it = (std.unicode.Utf8View.init(label_str) catch return null).iterator();
     var at: usize = 0;
     while (it.nextCodepoint()) |cp| {
         const len = std.unicode.utf8CodepointSequenceLength(cp) catch return null;
-        const folded = if (cp < 128) std.ascii.toLower(@intCast(cp)) else cp;
-        if (folded == want) return .{ .start = at, .end = at + len };
+        if (TypeAhead.fold(cp) == want) return .{ .start = at, .end = at + len };
         at += len;
     }
     return null;
