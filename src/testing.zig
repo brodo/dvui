@@ -27,6 +27,26 @@ pub fn click(b: dvui.enums.Button) !void {
     _ = try cw.addEventMouseButton(b, .release);
 }
 
+/// Drags from another program over the center of the widget, as the system
+/// does: the drag's begin, if it has none, and its place (`dvui.Event.Drop`).
+pub fn dragOver(tag: []const u8) !void {
+    const tag_data = dvui.tagGet(tag) orelse {
+        std.log.warn("tag \"{s}\" not found\n", .{tag});
+        return error.TagNotFound;
+    };
+    if (!tag_data.visible) return error.WidgetNotVisible;
+    try dvui.currentWindow().addEventDropPosition(tag_data.rect.center());
+}
+
+/// Drops the files at `paths` from another program on the center of the
+/// widget: the drag over it, its files and its end.
+pub fn dropFiles(tag: []const u8, paths: []const []const u8) !void {
+    try dragOver(tag);
+    const cw = dvui.currentWindow();
+    for (paths) |path| try cw.addEventDropFile(path);
+    try cw.addEventDropEnd();
+}
+
 pub fn writeText(text: []const u8) !void {
     const cw = dvui.currentWindow();
     _ = try cw.addEventText(.{ .text = text });

@@ -2431,15 +2431,62 @@ pub fn addEvent(self: *SDLBackend, win: *dvui.Window, event: c.SDL_Event) !bool 
             try win.addEventApp(.{ .action = .quit });
             return false;
         },
-        if (sdl3) c.SDL_EVENT_DROP_FILE else c.SDL_DROPFILE => {
+        // SDL sends a drag from another program as a begin, its positions, the
+        // files or the lines of text let go, each an event, and a complete,
+        // which comes alone where the drag left the window.  SDL2 gives no
+        // position.
+        if (sdl3) c.SDL_EVENT_DROP_BEGIN else c.SDL_DROPBEGIN => {
             if (self.log_events) {
-                log.debug("SDL event drop file: {s}\n", .{if (sdl3) event.drop.data else event.drop.file});
+                log.debug("SDL event drop begin\n", .{});
             }
+            try win.addEventDropBegin(null);
+            return false;
+        },
+        if (sdl3) c.SDL_EVENT_DROP_FILE else c.SDL_DROPFILE => {
+            const path = if (sdl3) event.drop.data else event.drop.file;
+            if (self.log_events) {
+                log.debug("SDL event drop file: {s}\n", .{path});
+            }
+            if (path != null) try win.addEventDropFile(std.mem.span(path));
+            if (!sdl3) c.SDL_free(path);
+            return false;
+        },
+        if (sdl3) c.SDL_EVENT_DROP_TEXT else c.SDL_DROPTEXT => {
+            const text = if (sdl3) event.drop.data else event.drop.file;
+            if (self.log_events) {
+                log.debug("SDL event drop text: {s}\n", .{text});
+            }
+            if (text != null) try win.addEventDropText(std.mem.span(text));
+            if (!sdl3) c.SDL_free(text);
+            return false;
+        },
+        if (sdl3) c.SDL_EVENT_DROP_COMPLETE else c.SDL_DROPCOMPLETE => {
+            if (self.log_events) {
+                log.debug("SDL event drop complete\n", .{});
+            }
+            try win.addEventDropEnd();
             return false;
         },
         else => {
             if (sdl3) {
                 switch (event.type) {
+                    c.SDL_EVENT_DROP_POSITION => {
+                        // in window coordinates, as the mouse's
+                        const windowW = self.windowSize().w;
+                        const scale = if (windowW == 0) 1.0 else (self.pixelSize().w / windowW);
+                        const window_size = self.nativeWindowSize();
+                        const x, const y = self.rotation.mapPoint(
+                            event.drop.x,
+                            event.drop.y,
+                            window_size.w,
+                            window_size.h,
+                        );
+                        if (self.log_events) {
+                            log.debug("SDL event drop position {d} {d}\n", .{ event.drop.x, event.drop.y });
+                        }
+                        try win.addEventDropPosition(.{ .x = x * scale, .y = y * scale });
+                        return false;
+                    },
                     c.SDL_EVENT_PINCH_BEGIN => {
                         // TODO: once SDL releases event.pinch.focus_x/y, use that
                         _ = try win.addEventGesture(.touch0, .pinch_begin);

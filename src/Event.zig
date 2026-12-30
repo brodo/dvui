@@ -11,6 +11,7 @@ pub const EventTypes = union(enum) {
     text: Text,
     window: Window,
     app: App,
+    drop: Drop,
 };
 
 /// Should not be set directly, use the `handle` method
@@ -32,6 +33,7 @@ pub fn format(self: *const Event, writer: *std.Io.Writer) !void {
         .text => try writer.print("}}", .{}),
         .window => |w| try writer.print("{s}}}", .{@tagName(w.action)}),
         .app => |a| try writer.print("{s}}}", .{@tagName(a.action)}),
+        .drop => |d| try writer.print("{s}}}", .{@tagName(d.action)}),
     }
 }
 
@@ -167,6 +169,41 @@ pub const Window = struct {
     };
 
     action: Action,
+};
+
+/// A drag from another program, such as files from the file manager, over the
+/// window, and its drop.  dvui's own drags within a window are mouse events
+/// (`dvui.dragStart`); this one is the system's, which no press in the window
+/// started.  A widget takes it by its rectangle, as a mouse event, with
+/// `dvui.eventMatch`, or with `dvui.dropped`.
+///
+/// One drag is a `.begin`, a `.position` in each frame while the place is
+/// known, then a `.files` or a `.text` where it was let go over the window,
+/// and an `.end`, which also comes alone where it left the window.  See
+/// `Window.addEventDropBegin`.
+pub const Drop = struct {
+    pub const Action = union(enum) {
+        /// The drag came over the window.  `p` is where it came, or the last
+        /// place the pointer was where the backend doesn't tell.
+        begin,
+        /// The drag is over `p`.  A single position event per frame while the
+        /// drag is over the window and its place is known, after the other
+        /// drop events, before the mouse's `.position`.  The widget under it
+        /// that takes the drop marks it handled, so that one widget alone
+        /// shows that it takes it, as with a highlight.
+        position,
+        /// The drag was let go at `p` with these files: the paths of all the
+        /// files of one drop, together.
+        files: []const []const u8,
+        /// The drag was let go at `p` with this text.
+        text: []const u8,
+        /// The drag left the window, or its drop was made.
+        end,
+    };
+
+    action: Action,
+    p: dvui.Point.Physical,
+    floating_win: dvui.Id,
 };
 
 pub const App = struct {

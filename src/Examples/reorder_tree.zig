@@ -141,6 +141,43 @@ pub fn reorderLists() void {
             }
         }
     }
+
+    if (dvui.expander(@src(), "From Another Program", .{ .default_expanded = true }, .{ .expand = .horizontal })) {
+        dropFromOutside();
+    }
+}
+
+/// A place that takes files or a text dragged from another program, as from
+/// the file manager, highlighted while a drag is over it.
+pub fn dropFromOutside() void {
+    var vbox = dvui.box(@src(), .{}, .{ .margin = .{ .x = 10 } });
+    defer vbox.deinit();
+
+    // The place takes the drag before its background is drawn, which shows
+    // whether the drag is over it; none of its children takes one.
+    var place: dvui.BoxWidget = undefined;
+    place.init(@src(), .{}, .{ .padding = .all(20), .margin = .all(10), .border = .all(1), .tag = "drop_place" });
+    var hovered = false;
+    if (dvui.dropped(place.data(), .{ .hovered = &hovered, .takes = .any })) |d| {
+        var text: std.Io.Writer.Allocating = .init(dvui.currentWindow().arena());
+        switch (d) {
+            .files => |files| for (files) |f| text.writer.print("{s}\n", .{f}) catch {},
+            .text => |t| text.writer.writeAll(t) catch {},
+        }
+        dvui.dataSetSlice(null, vbox.data().id, "last_dropped", text.written());
+    }
+    if (hovered) {
+        place.data().options.background = true;
+        place.data().options.color_fill = .{ .color = dvui.themeGet().color(.content, .fill_press) };
+        place.data().options.color_border = .{ .color = dvui.themeGet().focus };
+    }
+    place.drawBackground();
+    dvui.label(@src(), "Drop Files or Text\nfrom Another Program Here", .{}, .{});
+    place.deinit();
+
+    if (dvui.dataGetSlice(null, vbox.data().id, "last_dropped", []u8)) |ld| {
+        dvui.label(@src(), "Last Dropped\n{s}", .{ld}, .{});
+    }
 }
 
 pub fn reorderListsSimple(lay: reorderLayout, cross_drag: bool) void {

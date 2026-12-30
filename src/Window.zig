@@ -62,6 +62,10 @@ inject_motion_event: bool = false,
 
 dragging: dvui.Dragging = .{},
 
+/// The drag from another program over the window (`Event.Drop`), between its
+/// begin and its end.
+drop: Drop = .{},
+
 /// Press-and-hold duration before a context menu opens from touch or long click.
 hold_menu_duration_ns: i128 = 500_000_000,
 
@@ -703,6 +707,7 @@ pub fn deinit(self: *Self) void {
 
     if (dvui.accesskit_enabled) self.accesskit.deinit();
 
+    self.drop.clear(self.gpa);
     self.data_store.deinit(self.gpa);
 
     self.texture_cache.deinit(self.gpa, self.backend);
@@ -881,7 +886,7 @@ fn byKeyboard(self: *const Self, event_num: ?u16) bool {
         for (self.events.items) |e| {
             if (e.num == en) return switch (e.evt) {
                 .key, .text => true,
-                .mouse, .window, .app => false,
+                .mouse, .window, .app, .drop => false,
             };
         }
     }
@@ -897,7 +902,7 @@ pub fn focusEvents(self: *Self, event_num: u16, widgetId: ?Id) void {
                     e.target_widgetId = widgetId;
                 },
                 .mouse => {},
-                .window, .app => {},
+                .window, .app, .drop => {},
             }
         }
     }
@@ -938,7 +943,7 @@ pub fn captureEvents(self: *Self, event_num: u16, widgetId: ?Id, button: dvui.en
                         e.target_widgetId = widgetId;
                     }
                 },
-                .window, .app => {},
+                .window, .app, .drop => {},
             }
         }
     }
@@ -1460,6 +1465,102 @@ pub fn addEventApp(self: *Self, evt: Event.App) std.mem.Allocator.Error!void {
     try self.positionMouseEventAdd();
 }
 
+/// A drag from another program over the window (`Event.Drop`), as the backend
+/// adds it: whether one is over the window, where, and what was let go, held
+/// in `gpa` until its end.
+pub const Drop = struct {
+    over: bool = false,
+    /// Where it is, null until the backend tells.
+    p: ?Point.Physical = null,
+    files: std.ArrayList([]const u8) = .empty,
+    text: std.ArrayList(u8) = .empty,
+
+    fn clear(d: *Drop, gpa: std.mem.Allocator) void {
+        for (d.files.items) |f| gpa.free(f);
+        d.files.deinit(gpa);
+        d.text.deinit(gpa);
+        d.* = .{};
+    }
+};
+
+/// Add the begin of a drag from another program over the window, at `pt`
+/// where the backend knows it.  The drag goes on with
+/// `addEventDropPosition` as it moves, `addEventDropFile` for each file
+/// let go or `addEventDropText` for its text, and ends with `addEventDropEnd`,
+/// which adds the drop and the end (`Event.Drop`).  A file or a text without a
+/// begin begins the drag.
+///
+/// This can be called outside begin/end.  You should add all the events
+/// for a frame either before begin() or just after begin() and before
+/// calling normal dvui widgets.  end() clears the event list.
+pub fn addEventDropBegin(self: *Self, pt: ?Point.Physical) std.mem.Allocator.Error!void {
+    if (self.drop.over) {
+        if (pt) |p| self.drop.p = p;
+        return;
+    }
+    self.drop.over = true;
+    self.drop.p = pt;
+    try self.addEventDrop(.begin);
+}
+
+/// The drag from another program is over `pt`: the place of the
+/// `Event.Drop` `.position` of each frame from now.  See `addEventDropBegin`.
+pub fn addEventDropPosition(self: *Self, pt: Point.Physical) std.mem.Allocator.Error!void {
+    try self.addEventDropBegin(pt);
+    self.drop.p = pt;
+    // the frame's position event moves with it
+    self.positionMouseEventRemove();
+    try self.positionMouseEventAdd();
+}
+
+/// The drag from another program was let go with the file at `path` among
+/// those it carries.  The files of one drag are one `.files` event, which
+/// `addEventDropEnd` adds.  See `addEventDropBegin`.
+pub fn addEventDropFile(self: *Self, path: []const u8) std.mem.Allocator.Error!void {
+    try self.addEventDropBegin(null);
+    const kept = try self.gpa.dupe(u8, path);
+    errdefer self.gpa.free(kept);
+    try self.drop.files.append(self.gpa, kept);
+}
+
+/// The drag from another program was let go with `text`, which follows the
+/// text it already carries on a line of its own.  See `addEventDropBegin`.
+pub fn addEventDropText(self: *Self, text: []const u8) std.mem.Allocator.Error!void {
+    try self.addEventDropBegin(null);
+    if (self.drop.text.items.len > 0) try self.drop.text.append(self.gpa, '\n');
+    try self.drop.text.appendSlice(self.gpa, text);
+}
+
+/// The drag from another program ended: with its drop where it carries files
+/// or a text, which the `.files` or the `.text` event gives, then the `.end`;
+/// with the `.end` alone where it left the window.  See `addEventDropBegin`.
+pub fn addEventDropEnd(self: *Self) std.mem.Allocator.Error!void {
+    if (!self.drop.over) return;
+    defer self.drop.clear(self.gpa);
+    if (self.drop.files.items.len > 0) {
+        const files = try self.arena().alloc([]const u8, self.drop.files.items.len);
+        for (files, self.drop.files.items) |*to, from| to.* = try self.arena().dupe(u8, from);
+        try self.addEventDrop(.{ .files = files });
+    } else if (self.drop.text.items.len > 0) {
+        try self.addEventDrop(.{ .text = try self.arena().dupe(u8, self.drop.text.items) });
+    }
+    self.drop.over = false;
+    try self.addEventDrop(.end);
+}
+
+fn addEventDrop(self: *Self, action: Event.Drop.Action) std.mem.Allocator.Error!void {
+    self.positionMouseEventRemove();
+
+    const p = self.drop.p orelse self.mouse_pt;
+    self.event_num += 1;
+    try self.events.append(self.arena(), Event{
+        .num = self.event_num,
+        .evt = .{ .drop = .{ .action = action, .p = p, .floating_win = self.subwindows.windowFor(p) } },
+    });
+
+    try self.positionMouseEventAdd();
+}
+
 pub fn FPS(self: *const Self) f32 {
     const diff = self.frame_times[0];
     if (diff == 0) {
@@ -1830,6 +1931,15 @@ pub fn begin(
 }
 
 fn positionMouseEventAdd(self: *Self) std.mem.Allocator.Error!void {
+    // While a drag from another program is over the window, its position
+    // event comes right before the mouse's, and goes with it.
+    if (self.drop.over) if (self.drop.p) |p| {
+        try self.events.append(self.arena(), .{
+            .num = self.event_num + 1,
+            .evt = .{ .drop = .{ .action = .position, .p = p, .floating_win = self.subwindows.windowFor(p) } },
+        });
+    };
+
     const widget_id = self.captureId(self.pointer_last);
 
     try self.events.append(self.arena(), .{
@@ -1851,6 +1961,8 @@ fn positionMouseEventRemove(self: *Self) void {
             log.err("positionMouseEventRemove removed a non-mouse or non-position event\n", .{});
         }
     }
+    const last = self.events.getLastOrNull() orelse return;
+    if (last.evt == .drop and last.evt.drop.action == .position) _ = self.events.pop();
 }
 
 /// Return the cursor the gui wants.  Client code should cache this if
