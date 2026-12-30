@@ -202,6 +202,12 @@ pub fn preferredColorScheme(_: *TestingBackend) ?dvui.enums.ColorScheme {
     return null;
 }
 
+/// A window of the tests has the focus; a test takes it with
+/// `Window.systemFocusChanged`, as a backend that is told does.
+pub fn hasFocus(_: *@This()) bool {
+    return true;
+}
+
 pub fn prefersReducedMotion(_: *@This()) bool {
     return false;
 }

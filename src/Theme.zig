@@ -54,6 +54,21 @@ pub const Selection = struct {
     };
 };
 
+/// The caret of a text entry.
+pub const Caret = struct {
+    /// Its width, in natural pixels.
+    width: f32 = 2,
+    color: Fill = .focus,
+
+    pub const Fill = union(enum) {
+        /// the theme's `focus`
+        focus,
+        /// the text color of its text entry
+        text,
+        color: Color,
+    };
+};
+
 name: []const u8,
 
 /// widgets can use this if they need to adjust colors
@@ -68,6 +83,10 @@ text_select: ?Color = null,
 /// colors of selected text in textLayout and textEntry, with and without the
 /// focus.  Unlike `text_select`, each is drawn as given.  See `selectionColors`.
 selection: Selection = .{},
+
+/// the caret of textEntry, drawn while it has the focus in a window with the
+/// system's focus and nothing is selected
+caret: Caret = .{},
 
 /// fill for .content Style, fallback for any Style without fill.  Example is background of textLayout and textEntry.
 fill: Color,

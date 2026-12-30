@@ -1120,6 +1120,10 @@ pub fn preferredColorScheme(_: Context) ?dvui.enums.ColorScheme {
     return dvui.Backend.Common.windowsGetPreferredColorScheme();
 }
 
+pub fn hasFocus(self: Context) bool {
+    return win32.GetFocus() == hwndFromContext(self);
+}
+
 pub fn prefersReducedMotion(_: Context) bool {
     return false;
 }
@@ -1192,6 +1196,10 @@ pub fn hwndFromContext(ctx: Context) win32.HWND {
 }
 pub fn contextFromHwnd(hwnd: win32.HWND) Context {
     return @ptrCast(hwnd);
+}
+/// Whether `hwnd` was given its state yet, which `attach` does.
+fn hasState(hwnd: win32.HWND) bool {
+    return win32.GetWindowLongPtrW(hwnd, win32.WINDOW_LONG_PTR_INDEX._USERDATA) != 0;
 }
 fn stateFromHwnd(hwnd: win32.HWND) *WindowState {
     const addr: usize = @bitCast(win32.GetWindowLongPtrW(hwnd, win32.WINDOW_LONG_PTR_INDEX._USERDATA));
@@ -1466,6 +1474,7 @@ pub fn wndProc(
             return 0;
         },
         win32.WM_SETFOCUS, win32.WM_EXITSIZEMOVE, win32.WM_EXITMENULOOP => {
+            if (umsg == win32.WM_SETFOCUS and hasState(hwnd)) stateFromHwnd(hwnd).dvui_window.systemFocusChanged(true);
             if (dvui.accesskit_enabled and stateFromHwnd(hwnd).dvui_window.accesskit.status != .off) {
                 const events = dvui.AccessKit.c.accesskit_windows_adapter_update_window_focus_state(stateFromHwnd(hwnd).dvui_window.accesskit.adapter, true);
                 if (events) |_| {
@@ -1475,6 +1484,7 @@ pub fn wndProc(
             return 0;
         },
         win32.WM_KILLFOCUS, win32.WM_ENTERSIZEMOVE, win32.WM_ENTERMENULOOP => {
+            if (umsg == win32.WM_KILLFOCUS and hasState(hwnd)) stateFromHwnd(hwnd).dvui_window.systemFocusChanged(false);
             if (dvui.accesskit_enabled and stateFromHwnd(hwnd).dvui_window.accesskit.status != .off) {
                 const events = dvui.AccessKit.c.accesskit_windows_adapter_update_window_focus_state(stateFromHwnd(hwnd).dvui_window.accesskit.adapter, false);
                 if (events) |_| {

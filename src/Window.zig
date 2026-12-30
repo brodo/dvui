@@ -139,6 +139,15 @@ access_key_underline: dvui.enums.AccessKeyUnderline = .alt,
 /// `dvui.enums.CaretBlink`.  A text entry draws a frame at each change of its
 /// caret, by a timer, and none between.
 caret_blink: ?dvui.enums.CaretBlink = null,
+/// Whether this OS window has the system's keyboard focus, as the backend last
+/// reported it: read from `Backend.hasFocus` at `init`, and set by
+/// `systemFocusChanged` as it changes.  See `hasSystemFocus`.
+system_focus: bool = true,
+/// What `hasSystemFocus` says in place of `system_focus`, `null` where it says
+/// what the backend reported.  For a program that is driven, as by a test or
+/// a script, whose windows have no real focus.  A child OS window takes its
+/// parent's as it is made.
+system_focus_override: ?bool = null,
 /// Whether the keyboard moved the focus into the menu bar, which shows the
 /// access keys until its menus close.
 access_keys_cued: bool = false,
@@ -370,6 +379,7 @@ pub fn init(
     self.focus_ring = init_opts.focus_ring orelse .always;
     self.access_key_underline = init_opts.access_key_underline orelse .alt;
     self.caret_blink = init_opts.caret_blink;
+    self.system_focus = backend_ctx.hasFocus();
 
     const kb = init_opts.keybinds orelse blk: {
         if (builtin.os.tag.isDarwin()) {
@@ -660,6 +670,22 @@ pub fn systemColorSchemeChanged(self: *Self, scheme: ?dvui.enums.ColorScheme) vo
     while (child_win_it.next()) |child| {
         child.value_ptr.dvui_win.systemColorSchemeChanged(scheme);
     }
+}
+
+/// Called by the backend when this OS window gains or loses the system's
+/// keyboard focus.  Sets `system_focus`, and draws a frame where it changed.
+pub fn systemFocusChanged(self: *Self, focused: bool) void {
+    if (self.system_focus == focused) return;
+    self.system_focus = focused;
+    self.refreshWindow(@src(), null);
+}
+
+/// Whether this OS window has the system's keyboard focus: `system_focus`, or
+/// `system_focus_override` where it is set.  Without it a text entry draws no
+/// caret, and selected text is drawn in the colors of a widget without the
+/// focus (`Theme.selectionColors`).
+pub fn hasSystemFocus(self: *const Self) bool {
+    return self.system_focus_override orelse self.system_focus;
 }
 
 pub fn deinit(self: *Self) void {

@@ -126,6 +126,11 @@ pub fn preferredColorScheme(self: *PuglBackend) ?dvui.enums.ColorScheme {
         null;
 }
 
+/// Not told: it says it has the focus.
+pub fn hasFocus(_: *PuglBackend) bool {
+    return true;
+}
+
 pub fn prefersReducedMotion(_: *PuglBackend) bool {
     return false;
 }

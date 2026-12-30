@@ -1935,7 +1935,9 @@ fn addTextExInner(self: *TextLayoutWidget, text_in: []const u8, action: AddTextE
             // shared rect (e.g. the whole TextLayoutWidget) for a continuous
             // sweep across multiple lines/runs.
             const text_col = options.color(.text).split();
-            const sel_col = dvui.themeGet().selectionColors(self.focus_at_start);
+            // a text in a window without the system's focus has no focus either
+            const focused = self.focus_at_start and dvui.currentWindow().hasSystemFocus();
+            const sel_col = dvui.themeGet().selectionColors(focused);
             dvui.renderText(.{
                 .font = font,
                 .text = rtxt,
@@ -2851,6 +2853,23 @@ test "selected text is drawn in the theme's selection colors, which differ witho
     try std.testing.expectEqual(Color.black, fns.sel_text_color);
 
     fns.focus = true;
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqual(Color.blue, fns.sel_color);
+    try std.testing.expectEqual(Color.white, fns.sel_text_color);
+
+    // in a window that lost the system's focus the text has none either
+    t.window.systemFocusChanged(false);
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqual(Color.gray, fns.sel_color);
+    try std.testing.expectEqual(Color.black, fns.sel_text_color);
+
+    // a program that says the window has it draws it with the focus
+    t.window.system_focus_override = true;
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqual(Color.blue, fns.sel_color);
+
+    t.window.system_focus_override = null;
+    t.window.systemFocusChanged(true);
     try dvui.testing.settle(fns.frame);
     try std.testing.expectEqual(Color.blue, fns.sel_color);
     try std.testing.expectEqual(Color.white, fns.sel_text_color);

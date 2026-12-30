@@ -547,11 +547,16 @@ const caret_blink_slack_ns = 5 * std.time.ns_per_ms;
 /// Whether the caret is shown this frame, by `Window.caret_blink`: shown at
 /// once as the entry takes the focus and at each key, text or press of a
 /// pointer, and blinking from then.  Asks for a frame at its next change, by a
-/// timer, and for none between.
+/// timer, and for none between.  In a window without the system's focus it is
+/// hidden and asks for none, and it is shown at once as the window gains it.
 pub fn caretShown(self: *TextEntryWidget) bool {
     const cw = dvui.currentWindow();
-    const blink = cw.caret_blink orelse return true;
     const id = self.data().id;
+    if (!cw.hasSystemFocus()) {
+        dvui.dataRemove(null, id, "_caret_since");
+        return false;
+    }
+    const blink = cw.caret_blink orelse return true;
     const now = cw.frame_time_ns;
     var input = false;
     for (dvui.events()) |*e| switch (e.evt) {
@@ -578,9 +583,15 @@ pub fn drawCursor(self: *TextEntryWidget) void {
         // the cursor can be slightly outside the textLayout clip
         dvui.clipSet(self.scrollClip);
 
-        var crect = self.textLayout.cursor_rect.plus(.{ .x = -1 });
-        crect.w = 2;
-        self.textLayout.screenRectScale(crect).r.fill(.{}, .{ .color = .{ .color = dvui.themeGet().focus }, .fade = 1.0 });
+        const caret = dvui.themeGet().caret;
+        var crect = self.textLayout.cursor_rect.plus(.{ .x = -caret.width / 2 });
+        crect.w = caret.width;
+        const color: dvui.ColorOrGradient = switch (caret.color) {
+            .focus => .{ .color = dvui.themeGet().focus },
+            .text => self.data().options.color(.text),
+            .color => |c| .{ .color = c },
+        };
+        self.textLayout.screenRectScale(crect).r.fill(.{}, .{ .color = color, .fade = 1.0 });
     }
 }
 
@@ -1749,6 +1760,122 @@ test "the caret blinks by Window.caret_blink, a frame at each change and none be
     try Local.frames(&seen);
     try dvui.testing.expectFocused("entry");
     try std.testing.expectEqualSlices(Local.Frame, &.{.{ true, 0 }}, seen.items);
+}
+
+test "a window without the system's focus draws no caret and asks for no blink" {
+    var t = try dvui.testing.init(.{ .window_init_opts = .{
+        .caret_blink = .{ .shown_ms = 500, .hidden_ms = 500 },
+    } });
+    defer t.deinit();
+    dvui.reduce_motion = true;
+    defer dvui.reduce_motion = false;
+    const Local = struct {
+        var shown = false;
+
+        fn frame() !dvui.App.Result {
+            var entry: TextEntryWidget = undefined;
+            entry.init(@src(), .{}, .{ .tag = "entry" });
+            defer entry.deinit();
+            entry.processEvents();
+            entry.draw();
+            shown = entry.caret_shown;
+            return .ok;
+        }
+    };
+    const ms = std.time.ns_per_ms;
+    const win = t.window;
+
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.tab, .none);
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.expectFocused("entry");
+    try std.testing.expect(Local.shown);
+
+    // the window loses the focus: a frame is drawn, with no caret, and it
+    // asks for none after, though the entry keeps the focus
+    win.systemFocusChanged(false);
+    try std.testing.expect(win.extra_frames_needed > 0);
+    try dvui.testing.settle(Local.frame);
+    _ = try Local.frame();
+    try std.testing.expectEqual(null, try win.end(.{}));
+    try std.testing.expect(!Local.shown);
+    try win.begin(win.frame_time_ns + 300 * ms);
+    try dvui.testing.expectFocused("entry");
+    // a change to what it already has draws no frame
+    win.extra_frames_needed = 0;
+    win.systemFocusChanged(false);
+    try std.testing.expectEqual(0, win.extra_frames_needed);
+
+    // it gains it after the caret would have hidden: shown at once
+    win.systemFocusChanged(true);
+    _ = try Local.frame();
+    try std.testing.expect(Local.shown);
+    try std.testing.expect((try win.end(.{})) != null);
+    try win.begin(win.frame_time_ns + 300 * ms);
+
+    // a program that says the window has no focus hides it too
+    win.system_focus_override = false;
+    _ = try Local.frame();
+    try std.testing.expect(!Local.shown);
+    _ = try win.end(.{});
+    try win.begin(win.frame_time_ns + ms);
+    win.system_focus_override = null;
+}
+
+test "the caret is drawn as wide as the theme says, in the color it names" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    dvui.reduce_motion = true;
+    defer dvui.reduce_motion = false;
+    const Local = struct {
+        /// The width, in natural pixels, of what was drawn in the text's red,
+        /// the caret alone.
+        var width: ?f32 = null;
+
+        fn frame() !dvui.App.Result {
+            const cw = dvui.currentWindow();
+            var drawn: std.ArrayList(dvui.RenderCommand) = .empty;
+            const rendering = dvui.renderingSet(false);
+            const deferred = cw.defer_render_cmds;
+            cw.defer_render_cmds = &drawn;
+            {
+                var entry: TextEntryWidget = undefined;
+                entry.init(@src(), .{}, .{ .tag = "entry", .color_text = .{ .color = .red } });
+                defer entry.deinit();
+                entry.processEvents();
+                entry.draw();
+            }
+            cw.defer_render_cmds = deferred;
+            _ = dvui.renderingSet(rendering);
+            width = null;
+            for (drawn.items) |cmd| switch (cmd.cmd) {
+                .pathFillConvex => |pf| if (pf.opts.color == .color and std.meta.eql(pf.opts.color.color, .red)) {
+                    const tri = try pf.path.fillConvexTriangles(cw.arena(), pf.opts);
+                    width = tri.bounds.w / dvui.windowNaturalScale();
+                },
+                else => {},
+            };
+            return .ok;
+        }
+
+        fn caretWidth(caret: dvui.Theme.Caret) !f32 {
+            var theme = dvui.themeGet();
+            theme.caret = caret;
+            dvui.themeSet(theme);
+            try dvui.testing.settle(frame);
+            return width orelse error.NoCaret;
+        }
+    };
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.tab, .none);
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.expectFocused("entry");
+    // by default it is drawn in the theme's focus color, not the text's
+    try std.testing.expectEqual(null, Local.width);
+    const one = try Local.caretWidth(.{ .width = 1, .color = .text });
+    const three = try Local.caretWidth(.{ .width = 3, .color = .text });
+    try std.testing.expectApproxEqAbs(@as(f32, 2), three - one, 0.01);
+    _ = try Local.caretWidth(.{ .width = 1, .color = .{ .color = .red } });
 }
 
 test "text internal" {
