@@ -97,6 +97,15 @@ pub const InitOptions = struct {
     /// by the keybinds "undo" and "redo" and by `undo` and `redo`.
     undo: Undo = .{ .internal = .{} },
 
+    /// Whether the text can't be changed now: drawn grayed, as a grayed
+    /// button is, its fill the button's and its text blended into it, it
+    /// takes no event, so neither a key, a click, a selection nor the focus by
+    /// Tab, gives up the focus it had, draws no caret and no selection, so
+    /// copies nothing, does no `undo`, `redo` or `paste`, and is told to
+    /// AccessKit as disabled.  The program still sets its text.  A
+    /// `suggestion` of it opens no list, and its button is grayed too.
+    disabled: bool = false,
+
     pub const Undo = union(enum) {
         /// Keep no history: the keybinds "undo" and "redo" are left
         /// unhandled, for what holds the entry.
@@ -161,6 +170,7 @@ pub fn init(self: *TextEntryWidget, src: std.builtin.SourceLocation, init_opts: 
     }
 
     options = options.override(opts);
+    if (init_opts.disabled) options = grayed(options);
 
     // padding is interpreted as the padding for the TextLayoutWidget, but
     // we also need to add it to content size because TextLayoutWidget is
@@ -222,7 +232,11 @@ pub fn init(self: *TextEntryWidget, src: std.builtin.SourceLocation, init_opts: 
     // a text the program changed since the last frame leaves no history to undo
     if (self.history) |h| h.check(self.text[0..self.len]);
 
-    dvui.tabIndexSet(self.data().id, self.data().options.tab_index, self.data().rectScale().r);
+    if (init_opts.disabled) {
+        if (self.data().id == dvui.focusedWidgetId()) dvui.focusWidget(null, null, null);
+    } else {
+        dvui.tabIndexSet(self.data().id, self.data().options.tab_index, self.data().rectScale().r);
+    }
 
     dvui.parentSet(self.widget());
 
@@ -326,15 +340,21 @@ pub fn init(self: *TextEntryWidget, src: std.builtin.SourceLocation, init_opts: 
     sel.start = dvui.findUtf8Start(self.text[0..self.len], sel.start);
     sel.cursor = dvui.findUtf8Start(self.text[0..self.len], sel.cursor);
     sel.end = dvui.findUtf8Start(self.text[0..self.len], sel.end);
+    // a disabled entry shows no selection
+    if (init_opts.disabled) sel.moveCursor(sel.cursor, false);
 
     // textLayout clips to its content, but we need to get events out to our border
     dvui.clipSet(borderClip);
     if (self.data().accesskit_node()) |ak_node| {
-        AccessKit.nodeAddAction(ak_node, AccessKit.Action.focus);
-        AccessKit.nodeAddAction(ak_node, AccessKit.Action.set_value);
-        AccessKit.nodeAddAction(ak_node, AccessKit.Action.set_text_selection);
-        AccessKit.nodeAddAction(ak_node, AccessKit.Action.replace_selected_text);
-        AccessKit.nodeAddAction(ak_node, AccessKit.Action.scroll_into_view); // AK TODO - not yet implemented
+        if (init_opts.disabled) {
+            AccessKit.nodeSetDisabled(ak_node);
+        } else {
+            AccessKit.nodeAddAction(ak_node, AccessKit.Action.focus);
+            AccessKit.nodeAddAction(ak_node, AccessKit.Action.set_value);
+            AccessKit.nodeAddAction(ak_node, AccessKit.Action.set_text_selection);
+            AccessKit.nodeAddAction(ak_node, AccessKit.Action.replace_selected_text);
+            AccessKit.nodeAddAction(ak_node, AccessKit.Action.scroll_into_view); // AK TODO - not yet implemented
+        }
         AccessKit.nodeSetClipsChildren(ak_node); // AK TODO: Check this is correct?
 
         if (self.data().options.role != .password_input) {
@@ -353,7 +373,17 @@ pub fn matchEvent(self: *TextEntryWidget, e: *Event) bool {
     return match1 or match2 or match3;
 }
 
+/// `opts` drawn as a grayed button is: its fill the button's, and its text
+/// blended into that fill.
+fn grayed(opts: Options) Options {
+    var gray = opts;
+    gray.color_fill = (Options{ .style = .control, .theme = opts.theme }).color(.fill);
+    gray.color_text = .{ .color = dvui.Color.average(opts.color(.text).toColor(), gray.color(.fill).toColor()) };
+    return gray;
+}
+
 pub fn processEvents(self: *TextEntryWidget) void {
+    if (self.init_opts.disabled) return;
     const evts = dvui.events();
     for (evts) |*e| {
         if (!self.matchEvent(e))
@@ -509,7 +539,7 @@ pub fn draw(self: *TextEntryWidget) void {
 }
 
 pub fn drawBeforeText(self: *TextEntryWidget) void {
-    const focused = (self.data().id == dvui.focusedWidgetId());
+    const focused = !self.init_opts.disabled and self.data().id == dvui.focusedWidgetId();
 
     if (focused) {
         dvui.wantTextInput(self.data().borderRectScale().r.toNatural());
@@ -528,7 +558,7 @@ pub fn drawBeforeText(self: *TextEntryWidget) void {
 }
 
 pub fn drawAfterText(self: *TextEntryWidget) void {
-    const focused = (self.data().id == dvui.focusedWidgetId());
+    const focused = !self.init_opts.disabled and self.data().id == dvui.focusedWidgetId();
     if (focused) {
         self.drawCursor();
     }
@@ -940,6 +970,7 @@ pub fn setLen(self: *TextEntryWidget, newlen: usize) void {
 }
 
 pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
+    if (self.init_opts.disabled) return;
     // scroll gets first crack, because it is logically outside the text area
     self.scroll.scroll.?.processEvent(e);
     if (e.handled) return;
@@ -1469,6 +1500,7 @@ pub fn movePage(self: *TextEntryWidget, down: bool, select: bool) void {
 /// Ask the backend for the clipboard's text, which arrives as a text event
 /// and is pasted as one step of the history.
 pub fn paste(self: *TextEntryWidget) void {
+    if (self.init_opts.disabled) return;
     self.paste_pending.* = true;
     dvui.clipboardPasteRequest();
 }
@@ -1528,12 +1560,14 @@ pub fn copy(self: *TextEntryWidget) void {
 
 /// Undo the last step of the history, bringing back its text and selection.
 pub fn undo(self: *TextEntryWidget) void {
+    if (self.init_opts.disabled) return;
     const h = self.history orelse return;
     if (h.undo()) |edit| self.applyEdit(edit);
 }
 
 /// Redo the last step undone.
 pub fn redo(self: *TextEntryWidget) void {
+    if (self.init_opts.disabled) return;
     const h = self.history orelse return;
     if (h.redo()) |edit| self.applyEdit(edit);
 }
@@ -1928,6 +1962,72 @@ test "text internal" {
         break :blk text_buf;
     }[0..Local.limit];
     try std.testing.expectEqualStrings(full_text_buffer, Local.text);
+}
+
+test "a disabled entry takes no key, click or Tab, gives up its focus and opens no suggestion" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    const Local = struct {
+        var disabled = false;
+        var text: []const u8 = "";
+        var changed = false;
+        var opened = false;
+
+        fn frame() !dvui.App.Result {
+            var before = dvui.textEntry(@src(), .{}, .{ .tag = "before" });
+            before.deinit();
+
+            var entry: TextEntryWidget = undefined;
+            entry.init(@src(), .{ .text_initial = "kept", .disabled = disabled }, .{ .tag = "entry" });
+            const sug = dvui.suggestion(&entry, .{ .button = true, .open_on_focus = false });
+            entry.draw();
+            text = entry.getText();
+            if (disabled) {
+                changed = changed or entry.text_changed;
+                opened = opened or sug.willOpen();
+            }
+            sug.deinit();
+            entry.deinit();
+
+            var after = dvui.textEntry(@src(), .{}, .{ .tag = "after" });
+            after.deinit();
+            return .ok;
+        }
+        fn key(code: dvui.enums.Key) !void {
+            try dvui.testing.pressKey(code, .none);
+            try dvui.testing.settle(frame);
+        }
+    };
+
+    // focused while enabled, it gives up the focus as it is disabled
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.moveTo("entry");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.expectFocused("entry");
+    Local.disabled = true;
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.expectNotFocused("entry");
+
+    // a click, a key and a text reach nothing, and no list opens
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.expectNotFocused("entry");
+    try Local.key(.down);
+    try dvui.testing.writeText("typed");
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("kept", Local.text);
+    try std.testing.expect(!Local.changed);
+    try std.testing.expect(!Local.opened);
+
+    // Tab passes over it
+    try dvui.testing.moveTo("before");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.expectFocused("before");
+    try Local.key(.tab);
+    try dvui.testing.expectFocused("after");
 }
 
 test "text dynamic buffer" {

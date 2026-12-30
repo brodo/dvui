@@ -26,6 +26,12 @@ pub const InitOptions = struct {
     label: ?[]const u8 = null,
     placeholder: ?[]const u8 = null,
     selected_index: ?usize = null,
+    /// Whether the choice can't be changed now: drawn grayed, as a grayed
+    /// button is, its label and its triangle blended into its fill, it takes
+    /// no event, so neither opens by a click or a key nor takes the focus by
+    /// Tab, and is told to AccessKit as disabled; `typed` and `dropped` find
+    /// nothing.
+    disabled: bool = false,
 };
 
 pub fn wrapOuter(opts: Options) Options {
@@ -54,7 +60,13 @@ pub fn wrapInner(opts: Options) Options {
 
 /// It's expected to call this when `self` is `undefined`
 pub fn init(self: *DropdownWidget, src: std.builtin.SourceLocation, init_opts: InitOptions, opts: Options) void {
-    const options = defaults.override(opts);
+    var options = defaults.override(opts);
+    if (init_opts.disabled) {
+        const text = options.color(.text).toColor();
+        options.color_text = .{ .color = dvui.Color.average(text, options.color(.fill).toColor()) };
+        // no stop of Tab
+        options.tab_index = 0;
+    }
     self.* = .{
         .options = options,
         .init_options = init_opts,
@@ -65,8 +77,18 @@ pub fn init(self: *DropdownWidget, src: std.builtin.SourceLocation, init_opts: I
     };
     self.menu.init(src, .{ .dir = .horizontal }, wrapOuter(options));
 
-    self.menuItem.init(@src(), .{ .submenu = true, .focus_as_outline = true }, wrapInner(self.options));
-    self.menuItem.processEvents();
+    self.menuItem.init(@src(), .{
+        .submenu = true,
+        .focus_as_outline = true,
+        .disabled = init_opts.disabled,
+    }, wrapInner(self.options));
+    if (init_opts.disabled) {
+        // an open menu closes, and the focus it had leaves it
+        self.menu.submenus_activated = false;
+        if (self.menuItem.data().id == dvui.focusedWidgetId()) dvui.focusWidget(null, null, null);
+    } else {
+        self.menuItem.processEvents();
+    }
     self.menuItem.drawBackground();
 
     if (dvui.dataGet(null, self.data().id, "_drop_adjust", f32)) |adjust| self.drop_adjust = adjust;
@@ -228,7 +250,7 @@ pub fn dropped(self: *DropdownWidget) bool {
 ///
 /// Call it after `init` and before `dropped`.
 pub fn typed(self: *DropdownWidget, count: usize, context: anytype) ?usize {
-    if (self.drop != null) return null;
+    if (self.drop != null or self.init_options.disabled) return null;
     var picked: ?usize = null;
     for (dvui.events()) |*e| {
         if (!dvui.eventMatchSimple(e, self.menuItem.data())) continue;
@@ -449,4 +471,42 @@ test "a key typed in an open dropdown moves the highlight, and Enter chooses" {
     try TestTyped.key(.m, .none);
     try TestTyped.key(.enter, .none);
     try std.testing.expectEqual(@as(usize, 3), TestTyped.choice);
+}
+
+test "a disabled dropdown opens by no click and no key, and takes no focus by Tab" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    const Temp = struct {
+        var choice: usize = 0;
+        var picked: u32 = 0;
+        fn frame() !dvui.App.Result {
+            _ = dvui.button(@src(), "before", .{}, .{ .tag = "before" });
+            if (dvui.dropdown(@src(), TestTyped.entries, .{ .choice = &choice }, .{ .disabled = true }, .{
+                .tag = "dd",
+            })) picked += 1;
+            _ = dvui.button(@src(), "after", .{}, .{ .tag = "after" });
+            return .ok;
+        }
+        fn key(code: dvui.enums.Key) !void {
+            try dvui.testing.pressKey(code, .none);
+            try dvui.testing.settle(frame);
+        }
+    };
+
+    try dvui.testing.settle(Temp.frame);
+    try dvui.testing.moveTo("dd");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(Temp.frame);
+    try std.testing.expect(!TestTyped.open());
+    try std.testing.expectEqual(null, dvui.focusedWidgetId());
+
+    try dvui.testing.moveTo("before");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(Temp.frame);
+    try dvui.testing.expectFocused("before");
+    try Temp.key(.tab);
+    try dvui.testing.expectFocused("after");
+    try std.testing.expectEqual(0, Temp.choice);
+    try std.testing.expectEqual(0, Temp.picked);
 }
