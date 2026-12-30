@@ -2210,9 +2210,198 @@ pub fn eventMatch(e: *Event, opts: EventMatchOptions) bool {
                 return false;
             }
         },
+        .drop => |de| {
+            // a drag from another program reaches the widget under it, as
+            // the mouse does without a capture
+            if (de.floating_win != subwindowCurrentId()) {
+                if (builtin.mode == .debug and opts.debug) {
+                    log.debug("eventMatch {f} floating window above", .{e});
+                }
+                return false;
+            }
+
+            if (!opts.r.contains(de.p) or !clipGet().contains(de.p)) {
+                if (builtin.mode == .debug and opts.debug) {
+                    log.debug("eventMatch {f} not in rect or clip", .{e});
+                }
+                return false;
+            }
+        },
     }
 
     return true;
+}
+
+pub const DroppedOptions = struct {
+    /// Is set to true while a drag from another program is over the rect, and
+    /// the widget takes it
+    hovered: ?*bool = null,
+
+    /// The rect in which the drag and its drop are taken
+    ///
+    /// Defaults to the border rect of the `WidgetData`
+    rect: ?Rect.Physical = null,
+
+    /// Whether the widget takes the drop of files, of a text, or both.
+    takes: enum { files, text, any } = .files,
+};
+
+/// What another program dropped on a widget: the paths of its files, or its
+/// text.  See `dropped`.
+pub const Dropped = union(enum) {
+    files: []const []const u8,
+    text: []const u8,
+};
+
+/// What another program dropped on the widget, such as files from the file
+/// manager, in this frame.  While the drag is over the widget it sets
+/// `opts.hovered`, and takes the drag's `.position`, so that no widget
+/// behind it shows that it takes it (`Event.Drop`).  A widget with children
+/// that take drops calls it after them, so that they take theirs first; one
+/// with none may call it before it draws its background, to highlight it.
+///
+/// What a drag carries is known at its drop only: a widget that takes files
+/// alone is hovered by a drag of text too, and is not given its drop.
+///
+/// Only valid between `Window.begin`and `Window.end`.
+pub fn dropped(wd: *const WidgetData, opts: DroppedOptions) ?Dropped {
+    var ret: ?Dropped = null;
+    const r = opts.rect orelse wd.borderRectScale().r;
+    for (dvui.events()) |*e| {
+        if (e.evt != .drop or !dvui.eventMatch(e, .{ .id = wd.id, .r = r })) continue;
+        switch (e.evt.drop.action) {
+            .position => {
+                e.handle(@src(), wd);
+                if (opts.hovered) |h| h.* = true;
+            },
+            .files => |files| if (opts.takes != .text) {
+                e.handle(@src(), wd);
+                ret = .{ .files = files };
+            },
+            .text => |text| if (opts.takes != .files) {
+                e.handle(@src(), wd);
+                ret = .{ .text = text };
+            },
+            .begin, .end => {},
+        }
+    }
+    return ret;
+}
+
+/// Boxes side by side, "a" and "b", and "inner" in "b", each a target of
+/// `dropped`, which note what they were given in the last frame and whether
+/// they were hovered.
+const DropTest = struct {
+    const names = [_][]const u8{ "a", "b", "inner" };
+    var hovered: [3]bool = @splat(false);
+    var got: [3]?Dropped = @splat(null);
+    var takes: DroppedOptions = .{};
+
+    fn frame() !dvui.App.Result {
+        hovered = @splat(false);
+        got = @splat(null);
+        var row = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .both });
+        defer row.deinit();
+        for (0..2) |k| {
+            var place = dvui.box(@src(), .{}, .{ .id_extra = k, .tag = names[k], .min_size_content = .all(100) });
+            defer place.deinit();
+            if (k == 1) {
+                var inner = dvui.box(@src(), .{}, .{ .tag = names[2], .min_size_content = .all(20) });
+                target(inner.data(), 2);
+                inner.deinit();
+            }
+            target(place.data(), k);
+        }
+        return .ok;
+    }
+
+    /// What was dropped outlives the frame's arena, which the test reads after.
+    var kept: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+
+    fn target(wd: *const WidgetData, k: usize) void {
+        var opts = takes;
+        opts.hovered = &hovered[k];
+        const d = dropped(wd, opts) orelse return;
+        const a = kept.allocator();
+        got[k] = switch (d) {
+            .files => |files| blk: {
+                const copy = a.alloc([]const u8, files.len) catch @panic("OOM");
+                for (copy, files) |*to, from| to.* = a.dupe(u8, from) catch @panic("OOM");
+                break :blk .{ .files = copy };
+            },
+            .text => |text| .{ .text = a.dupe(u8, text) catch @panic("OOM") },
+        };
+    }
+};
+
+test "the files of a drop from another program reach the widget under them, together" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    DropTest.takes = .{};
+
+    try dvui.testing.settle(DropTest.frame);
+    try dvui.testing.dropFiles("a", &.{ "/home/ada/one", "/home/ada/two" });
+    _ = try dvui.testing.step(DropTest.frame);
+    const files = DropTest.got[0].?.files;
+    try std.testing.expectEqual(2, files.len);
+    try std.testing.expectEqualStrings("/home/ada/one", files[0]);
+    try std.testing.expectEqualStrings("/home/ada/two", files[1]);
+    try std.testing.expectEqual(null, DropTest.got[1]);
+    try std.testing.expectEqual(null, DropTest.got[2]);
+    try std.testing.expect(!currentWindow().drop.over);
+}
+
+test "a drag from another program hovers the one widget under it that takes it, until it leaves" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    DropTest.takes = .{};
+
+    try dvui.testing.settle(DropTest.frame);
+    const cw = currentWindow();
+    try cw.addEventDropBegin(null);
+    _ = try dvui.testing.step(DropTest.frame);
+    // its place not known yet
+    try std.testing.expectEqual([3]bool{ false, false, false }, DropTest.hovered);
+
+    try dvui.testing.dragOver("b");
+    _ = try dvui.testing.step(DropTest.frame);
+    try std.testing.expectEqual([3]bool{ false, true, false }, DropTest.hovered);
+    // every frame while it is over the window, though it does not move
+    _ = try dvui.testing.step(DropTest.frame);
+    try std.testing.expectEqual([3]bool{ false, true, false }, DropTest.hovered);
+
+    // the child takes it first: "b" behind it is not hovered
+    try dvui.testing.dragOver("inner");
+    _ = try dvui.testing.step(DropTest.frame);
+    try std.testing.expectEqual([3]bool{ false, false, true }, DropTest.hovered);
+
+    try cw.addEventDropEnd();
+    _ = try dvui.testing.step(DropTest.frame);
+    try std.testing.expectEqual([3]bool{ false, false, false }, DropTest.hovered);
+    try std.testing.expectEqual([3]?Dropped{ null, null, null }, DropTest.got);
+}
+
+test "a text dropped from another program reaches a widget that takes text, its lines together" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    DropTest.takes = .{};
+    try dvui.testing.settle(DropTest.frame);
+    const cw = currentWindow();
+    try dvui.testing.dragOver("a");
+    try cw.addEventDropText("a line");
+    try cw.addEventDropEnd();
+    _ = try dvui.testing.step(DropTest.frame);
+    // a widget that takes files alone is not given it
+    try std.testing.expectEqual(null, DropTest.got[0]);
+
+    DropTest.takes = .{ .takes = .text };
+    try dvui.testing.dragOver("a");
+    try cw.addEventDropText("a line");
+    try cw.addEventDropText("another");
+    try cw.addEventDropEnd();
+    _ = try dvui.testing.step(DropTest.frame);
+    try std.testing.expectEqualStrings("a line\nanother", DropTest.got[0].?.text);
 }
 
 pub const ClickOptions = struct {
