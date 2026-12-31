@@ -23,6 +23,9 @@ file_dialog_kept: ?*dvui.FileDialog.Pending = null,
 file_dialogs_shown: u32 = 0,
 /// The thread that answers the last request, until `fileDialogJoin`
 file_dialog_thread: ?std.Thread = null,
+/// What `systemAppearance` reports, which a test changes with
+/// `systemAppearanceFeed` as a system's settings change
+system_appearance: dvui.SystemAppearance = .{},
 
 pub const FileDialogReply = union(enum) {
     chosen: []const [*:0]const u8,
@@ -224,6 +227,18 @@ pub fn openURL(_: *TestingBackend, _: []const u8, _: bool) std.mem.Allocator.Err
 
 pub fn preferredColorScheme(_: *TestingBackend) ?dvui.enums.ColorScheme {
     return null;
+}
+
+pub fn systemAppearance(self: *TestingBackend) dvui.SystemAppearance {
+    return self.system_appearance;
+}
+
+/// Changes what `systemAppearance` reports to `appearance` and wakes the
+/// program, as a backend does that is told the system's settings changed.
+/// The primary window takes it in its next `Window.begin`.
+pub fn systemAppearanceFeed(self: *TestingBackend, appearance: dvui.SystemAppearance) void {
+    self.system_appearance = appearance;
+    self.refresh();
 }
 
 /// A window of the tests has the focus; a test takes it with
