@@ -2134,7 +2134,7 @@ pub fn eventMatch(e: *Event, opts: EventMatchOptions) bool {
                 }
             }
         },
-        .key, .text => {
+        .key, .text, .access => {
             if (e.target_widgetId != opts.id and (opts.focus_id == null or opts.focus_id.? != e.target_widgetId)) {
                 // not the focused widget
                 if (builtin.mode == .debug and opts.debug) {
@@ -6709,12 +6709,12 @@ pub fn textEntryNumber(src: std.builtin.SourceLocation, comptime T: type, init_o
         AccessKit.nodeClearValue(ak_node); // Only set a numberic value
         if (@typeInfo(T) == .float) {
             if (init_opts.min) |min| AccessKit.nodeSetMinNumericValue(ak_node, @floatCast(min));
-            if (init_opts.max) |max| AccessKit.nodeSetMinNumericValue(ak_node, @floatCast(max));
+            if (init_opts.max) |max| AccessKit.nodeSetMaxNumericValue(ak_node, @floatCast(max));
             if (num) |value|
                 AccessKit.nodeSetNumericValue(ak_node, @floatCast(value));
         } else {
             if (init_opts.min) |min| AccessKit.nodeSetMinNumericValue(ak_node, @floatFromInt(min));
-            if (init_opts.max) |max| AccessKit.nodeSetMinNumericValue(ak_node, @floatFromInt(max));
+            if (init_opts.max) |max| AccessKit.nodeSetMaxNumericValue(ak_node, @floatFromInt(max));
             if (num) |value|
                 AccessKit.nodeSetNumericValue(ak_node, @floatFromInt(value));
         }

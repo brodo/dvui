@@ -12,6 +12,7 @@ pub const EventTypes = union(enum) {
     window: Window,
     app: App,
     drop: Drop,
+    access: Access,
 };
 
 /// Should not be set directly, use the `handle` method
@@ -34,6 +35,7 @@ pub fn format(self: *const Event, writer: *std.Io.Writer) !void {
         .window => |w| try writer.print("{s}}}", .{@tagName(w.action)}),
         .app => |a| try writer.print("{s}}}", .{@tagName(a.action)}),
         .drop => |d| try writer.print("{s}}}", .{@tagName(d.action)}),
+        .access => |a| try writer.print("{s}}}", .{@tagName(a.action)}),
     }
 }
 
@@ -212,6 +214,25 @@ pub const Drop = struct {
     action: Action,
     p: dvui.Point.Physical,
     floating_win: dvui.Id,
+};
+
+/// An action that an assistive technology, such as a screen reader, asks of
+/// the widget `target_widgetId`.  AccessKit adds it for an action that is no
+/// click, focus or text (see `Window.addEventAccess`), and it matches the
+/// widget whose id is the target, as a key event matches the focused one.
+pub const Access = struct {
+    pub const Action = enum {
+        /// Show the widget's children, as a branch of a tree opens.
+        expand,
+        /// Hide the widget's children, as a branch of a tree closes.
+        collapse,
+        /// Scroll the scroll areas around the widget until it is in view.
+        /// Every widget answers it as it registers, unless a widget took the
+        /// event before.
+        scroll_into_view,
+    };
+
+    action: Action,
 };
 
 pub const App = struct {

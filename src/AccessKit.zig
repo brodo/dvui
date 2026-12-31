@@ -168,8 +168,12 @@ inline fn nodeCreateFake(_: *AccessKit, _: *dvui.WidgetData, _: Role) ?*Node {
 /// Returns null if no accessibility information is required for this widget.
 pub fn nodeCreateReal(self: *AccessKit, wd: *dvui.WidgetData, role: Role) ?*Node {
     if (wd.options.role == .none) return null;
-    // text runs are created even if not visible.
-    if (!wd.visible() and wd.id != dvui.focusedWidgetId() and role != .text_run) return null;
+    // Text runs are created even if not visible, and so are the items of a
+    // set, as the rows of a list scrolled out of view, so that a screen reader
+    // can move to them and scroll them into view.
+    const visible = wd.visible();
+    const in_set = if (wd.options.access) |access| access.position != null else false;
+    if (!visible and wd.id != dvui.focusedWidgetId() and role != .text_run and !in_set) return null;
     if (role == .text_run and self.text_run_parent == null) {
         log.debug("skipping ak text run for widget {x}, text_run_parent null", .{wd.id});
         return null;
@@ -195,7 +199,9 @@ pub fn nodeCreateReal(self: *AccessKit, wd: *dvui.WidgetData, role: Role) ?*Node
 
     const ak_node = nodeNew(role.asU8()) orelse return null;
     wd.ak_node = ak_node;
-    const border_rect = dvui.clipGet().intersect(wd.borderRectScale().r);
+    // A widget out of view keeps its whole rect, which tells where it is.
+    const whole_rect = wd.borderRectScale().r;
+    const border_rect = if (visible) dvui.clipGet().intersect(whole_rect) else whole_rect;
     nodeSetBounds(ak_node, .{ .x0 = border_rect.x, .y0 = border_rect.y, .x1 = border_rect.bottomRight().x, .y1 = border_rect.bottomRight().y });
     if (debug_node_tree)
         std.debug.print("Bounds for {[id]x}:{[id]d} {{ {[x0]}, {[y0]}, {[x1]}, {[y1]} }}\n", .{ .id = wd.id, .x0 = border_rect.x, .y0 = border_rect.y, .x1 = border_rect.bottomRight().x, .y1 = border_rect.bottomRight().y });
@@ -431,18 +437,24 @@ pub fn textRunCreateEmpty(self: *AccessKit, node_id: dvui.Id, controlling_widget
     }, &text_info, r);
 }
 
-/// Returns a point in the middle of the access kit's node's bounds (i.e. the widget's bounds)
-fn boundsMidPoint(ak_node: *Node, request: ActionRequest) error{UnknownBounds}!dvui.Point.Physical {
-    const bounds = blk: {
-        const bounds_maybe = nodeBounds(ak_node);
-        if (bounds_maybe.has_value) {
-            break :blk bounds_maybe.value;
-        } else {
-            log.debug("Action {d} received for a target {x} without node bounds.", .{ request.action, request.target });
-            return error.UnknownBounds;
-        }
+/// Returns the point in the middle of the bounds of the node that `request`
+/// targets, which are the widget's bounds.  Returns null if the target has no
+/// node this frame or its node has no bounds.
+fn targetMidPoint(self: *AccessKit, request: ActionRequest) ?dvui.Point.Physical {
+    const ak_node = self.nodes.get(@fromBackingInt(@intCast(request.target_node))) orelse {
+        log.debug("Action {d} received for a target {x} without a node.", .{ request.action, request.target_node });
+        return null;
     };
-    return .{ .x = @floatCast((bounds.x0 + bounds.x1) / 2), .y = @floatCast((bounds.y0 + bounds.y1) / 2) };
+    const bounds = nodeBounds(ak_node);
+    if (!bounds.has_value) {
+        log.debug("Action {d} received for a target {x} without node bounds.", .{
+            request.action,
+            request.target_node,
+        });
+        return null;
+    }
+    const b = bounds.value;
+    return .{ .x = @floatCast((b.x0 + b.x1) / 2), .y = @floatCast((b.y0 + b.y1) / 2) };
 }
 
 /// Convert any actions during the frame into events to be processed next frame
@@ -451,43 +463,41 @@ fn processActions(self: *AccessKit) void {
     const window: *dvui.Window = @alignCast(@fieldParentPtr("accesskit", self));
 
     for (self.action_requests.items) |request| {
+        const target: dvui.Id = @fromBackingInt(@intCast(request.target_node));
         switch (request.action) {
             Action.click => {
-                const ak_node = self.nodes.get(@fromBackingInt(@intCast(request.target_node))) orelse {
-                    log.debug("Action {d} received for a target {x} without a node.", .{ request.action, request.target_node });
-                    return;
-                };
-                const bounds = blk: {
-                    const bounds_maybe = nodeBounds(ak_node);
-                    if (bounds_maybe.has_value) break :blk bounds_maybe.value;
-                    log.debug("Action {d} received for a target {x} without node bounds.", .{ request.action, request.target_node });
-                    return;
-                };
-                const click_point: dvui.Point.Physical = .{ .x = @floatCast((bounds.x0 + bounds.x1) / 2), .y = @floatCast((bounds.y0 + bounds.y1) / 2) };
+                const click_point = self.targetMidPoint(request) orelse continue;
 
-                _ = window.addEventMouseMotion(.{ .pt = click_point, .target_id = @fromBackingInt(@intCast(request.target_node)) }) catch |err| logEventAddError(@src(), err);
+                _ = window.addEventMouseMotion(.{ .pt = click_point, .target_id = target }) catch |err|
+                    logEventAddError(@src(), err);
 
                 // sending a left press also sends a focus event
-                _ = window.addEventPointer(.{ .button = .left, .action = .press, .target_id = @fromBackingInt(@intCast(request.target_node)) }) catch |err| logEventAddError(@src(), err);
-                _ = window.addEventPointer(.{ .button = .left, .action = .release, .target_id = @fromBackingInt(@intCast(request.target_node)) }) catch |err| logEventAddError(@src(), err);
+                _ = window.addEventPointer(.{ .button = .left, .action = .press, .target_id = target }) catch |err|
+                    logEventAddError(@src(), err);
+                _ = window.addEventPointer(.{ .button = .left, .action = .release, .target_id = target }) catch |err|
+                    logEventAddError(@src(), err);
             },
             Action.focus => {
-                // AK TODO:
+                // A focus event aimed at the widget, as a press sends before
+                // it, focuses the widget that takes a click.
+                const mid_point = self.targetMidPoint(request) orelse continue;
+                _ = window.addEventFocus(.{ .pt = mid_point, .target_id = target }) catch |err|
+                    logEventAddError(@src(), err);
+            },
+            Action.expand, Action.collapse, Action.scroll_into_view => {
+                const action: dvui.Event.Access.Action = switch (request.action) {
+                    Action.expand => .expand,
+                    Action.collapse => .collapse,
+                    else => .scroll_into_view,
+                };
+                window.addEventAccess(.{ .action = action, .target_id = target }) catch |err|
+                    logEventAddError(@src(), err);
             },
             Action.set_value => {
-                const ak_node = self.nodes.get(@fromBackingInt(@intCast(request.target_node))) orelse {
-                    log.debug("Action {d} received for a target {x} without a node.", .{ request.action, request.target_node });
-                    return;
-                };
                 if (request.data.has_value) {
-                    const bounds = _: {
-                        const bounds_maybe = nodeBounds(ak_node);
-                        if (bounds_maybe.has_value) break :_ bounds_maybe.value;
-                        log.debug("Action {d} received for a target {x} without node bounds.", .{ request.action, request.target_node });
-                        return;
-                    };
-                    const mid_point: dvui.Point.Physical = .{ .x = @floatCast((bounds.x0 + bounds.x1) / 2), .y = @floatCast((bounds.y0 + bounds.y1) / 2) };
-                    _ = window.addEventFocus(.{ .pt = mid_point, .target_id = @fromBackingInt(@intCast(request.target_node)) }) catch |err| logEventAddError(@src(), err);
+                    const mid_point = self.targetMidPoint(request) orelse continue;
+                    _ = window.addEventFocus(.{ .pt = mid_point, .target_id = target }) catch |err|
+                        logEventAddError(@src(), err);
 
                     const text_value: []const u8 = value: {
                         switch (request.data.value.tag) {
@@ -502,8 +512,14 @@ fn processActions(self: *AccessKit) void {
                             },
                         }
                     };
-                    _ = window.addEventTextSelect(.{ .start = 0, .end = std.math.maxInt(usize), .target_id = @fromBackingInt(@intCast(request.target_node)) }) catch |err| logEventAddError(@src(), err);
-                    _ = window.addEventText(.{ .text = text_value, .target_id = @fromBackingInt(@intCast(request.target_node)) }) catch |err| logEventAddError(@src(), err);
+                    const all: dvui.Window.AddEventTextSelectOptions = .{
+                        .start = 0,
+                        .end = std.math.maxInt(usize),
+                        .target_id = target,
+                    };
+                    _ = window.addEventTextSelect(all) catch |err| logEventAddError(@src(), err);
+                    _ = window.addEventText(.{ .text = text_value, .target_id = target }) catch |err|
+                        logEventAddError(@src(), err);
                 }
             },
             Action.set_text_selection => {
@@ -543,9 +559,6 @@ fn processActions(self: *AccessKit) void {
                 }
             },
             Action.replace_selected_text => {
-                // TODO:
-            },
-            Action.scroll_into_view => {
                 // TODO:
             },
             else => |action| {
