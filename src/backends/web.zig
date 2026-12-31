@@ -865,6 +865,8 @@ pub fn clipboardHasText(_: *WebBackend) bool {
     return true;
 }
 
+/// Sets the clipboard's text. The backend writes text alone, so a copy in
+/// several formats keeps its plain text, and a browser has no primary selection.
 pub fn clipboardTextSet(_: *WebBackend, text: []const u8) !void {
     wasm.wasm_clipboardTextSet(text.ptr, text.len);
 }

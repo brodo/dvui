@@ -52,6 +52,25 @@ pub const InitOptions = struct {
     show_touch_draggables: bool = true,
 
     process_events_in_deinit: bool = true,
+
+    /// Where the text a selection puts on the primary selection comes from,
+    /// on a system that has one (`dvui.primarySelectionHas`).
+    primary_selection: PrimarySelection = .laid_out,
+};
+
+/// Where the text a selection puts on the primary selection comes from. The
+/// selection is put there once the person has made it or changed it, by the
+/// mouse when the button is released and by the keyboard at each key, and not
+/// again while it stays the same.
+pub const PrimarySelection = enum {
+    /// The layout puts the selected text it lays out there, in the frame after
+    /// the selection was made.
+    laid_out,
+    /// The layout sets `primary_selection_due` in `addTextDone`, for the
+    /// widget that owns the text to put it there, as `TextEntryWidget` does.
+    owner,
+    /// Nothing is put there, as for a password.
+    none,
 };
 
 pub const Selection = struct {
@@ -151,6 +170,12 @@ const State = struct {
     // true if a run kept last frame may link to the wrong run on its line, so
     // all runs are built again
     textruns_rebuild: bool = false,
+    // the bytes of the selection put on the primary selection last, until the
+    // selection is empty
+    primary_region: ?Region = null,
+    // true if the next frame puts the selected text it lays out on the
+    // primary selection
+    primary_due: bool = false,
 };
 
 // A text run as AccessKit was given it, so that a run that has not changed in
@@ -280,6 +305,15 @@ add_text_done: bool = false,
 copy_sel: ?Selection = null,
 copy_slice: ?[]u8 = null,
 
+primary_selection: PrimarySelection,
+// the selection whose text is collected for the primary selection, and what
+// was collected of it
+primary_sel: ?Selection = null,
+primary_slice: ?[]u8 = null,
+/// True after `addTextDone` if the layout's `primary_selection` is `.owner`
+/// and the selection is to be put on the primary selection.
+primary_selection_due: bool = false,
+
 focus_at_start: bool = false,
 /// SAFETY: Set in `touchEditing`
 te_floating: FloatingWidget = undefined,
@@ -342,6 +376,7 @@ pub fn init(self: *TextLayoutWidget, src: std.builtin.SourceLocation, init_opts:
         .kerning = init_opts.kerning,
         .touch_edit_just_focused = init_opts.touch_edit_just_focused,
         .process_events_in_deinit = init_opts.process_events_in_deinit,
+        .primary_selection = init_opts.primary_selection,
 
         // SAFETY: set below
         .selection = undefined,
@@ -352,6 +387,10 @@ pub fn init(self: *TextLayoutWidget, src: std.builtin.SourceLocation, init_opts:
         .prev_width = self.data().rect.w,
     });
     self.selection = if (init_opts.selection) |sel_in| sel_in else dvui.dataGetPtrDefault(null, self.wd.id, "_selection", Selection, .{});
+    if (self.state.primary_due) {
+        self.state.primary_due = false;
+        if (self.primary_selection == .laid_out) self.primary_sel = self.selection.*;
+    }
 
     if (dvui.dataGetSlice(null, self.wd.id, "__byte_pos", []BytePos)) |bh| self.byte_heights = bh;
     if (dvui.dataGetSlice(null, self.wd.id, "__line_ascents", []LineAscent)) |la| self.line_ascents = la;
@@ -1291,10 +1330,10 @@ fn cacheLayoutNeeded(self: *TextLayoutWidget) CacheLayoutNeed {
     var force_start: usize = self.edit_start;
     var force_end: usize = self.edit_end;
 
-    if (self.copy_sel) |sel| {
+    for ([_]?Selection{ self.copy_sel, self.primary_sel }) |copying| if (copying) |sel| {
         force_start = @min(force_start, sel.start);
         force_end = @max(force_end, sel.end);
-    }
+    };
 
     // CURSOR_NOTE: This whole cursor thing is because in cases where we are looking
     // for the cursor, or the cursor is moving further into the document,
@@ -2187,42 +2226,85 @@ fn lineAscent(self: *TextLayoutWidget, ascent: f32) void {
 
 // Copies what the selection being copied holds of part, the text that starts
 // at bytes_seen, and gives the clipboard what was copied once the selection
-// ends in part.
+// ends in part. Does the same for the selection whose text goes on the
+// primary selection.
 fn copyPart(self: *TextLayoutWidget, part: []const u8) void {
-    const cw = dvui.currentWindow();
-    const end = part.len;
     if (self.copy_sel) |sel| {
-        // we are copying to clipboard
-        if (sel.start < self.bytes_seen + end) {
-            // need to copy some
-            const cstart = if (sel.start < self.bytes_seen) 0 else (sel.start - self.bytes_seen);
-            const cend = if (sel.end < self.bytes_seen + end) (sel.end - self.bytes_seen) else end;
-
-            // initialize or realloc
-            if (self.copy_slice) |slice| {
-                const old_len = slice.len;
-                self.copy_slice = cw.arena().realloc(slice, slice.len + (cend - cstart)) catch slice;
-                if (self.copy_slice.?.len == old_len) {
-                    dvui.log.debug("copy_slice realloc failed, copying will be incomplete", .{});
-                } else {
-                    @memcpy(self.copy_slice.?[old_len..], part[cstart..cend]);
-                }
-            } else {
-                self.copy_slice = cw.arena().dupe(u8, part[cstart..cend]) catch |err| blk: {
-                    dvui.logError(@src(), err, "Could not allocate copy slice for text: {s}", .{part[cstart..cend]});
-                    break :blk null;
-                };
-            }
-
-            // push to clipboard if done
-            if (sel.end <= self.bytes_seen + end) {
-                dvui.clipboardTextSet(self.copy_slice.?);
-                self.copy_sel = null;
-                cw.arena().free(self.copy_slice.?);
-                self.copy_slice = null;
-            }
+        if (self.collectPart(sel, &self.copy_slice, part)) {
+            dvui.clipboardTextSet(self.copy_slice orelse "");
+            self.copy_sel = null;
+            self.copyFree(&self.copy_slice);
         }
     }
+    if (self.primary_sel) |sel| {
+        if (self.collectPart(sel, &self.primary_slice, part)) {
+            dvui.primarySelectionSet(self.primary_slice orelse "");
+            self.primary_sel = null;
+            self.copyFree(&self.primary_slice);
+        }
+    }
+}
+
+// Appends to slice what sel holds of part, the text that starts at
+// bytes_seen. Returns true if sel ends in part.
+fn collectPart(self: *TextLayoutWidget, sel: Selection, slice: *?[]u8, part: []const u8) bool {
+    const cw = dvui.currentWindow();
+    const end = part.len;
+    if (sel.start >= self.bytes_seen + end) return false;
+
+    const cstart = if (sel.start < self.bytes_seen) 0 else (sel.start - self.bytes_seen);
+    const cend = if (sel.end < self.bytes_seen + end) (sel.end - self.bytes_seen) else end;
+
+    // initialize or realloc
+    if (slice.*) |s| {
+        const old_len = s.len;
+        slice.* = cw.arena().realloc(s, s.len + (cend - cstart)) catch s;
+        if (slice.*.?.len == old_len) {
+            dvui.log.debug("copy_slice realloc failed, copying will be incomplete", .{});
+        } else {
+            @memcpy(slice.*.?[old_len..], part[cstart..cend]);
+        }
+    } else {
+        slice.* = cw.arena().dupe(u8, part[cstart..cend]) catch |err| blk: {
+            dvui.logError(@src(), err, "Could not allocate copy slice for text: {s}", .{part[cstart..cend]});
+            break :blk null;
+        };
+    }
+
+    return sel.end <= self.bytes_seen + end;
+}
+
+// Puts the selection on the primary selection, as `primary_selection` says,
+// if it holds text and differs from the one put there last. While the mouse
+// drags it, it waits for the button's release.
+fn primaryCheck(self: *TextLayoutWidget) void {
+    if (self.primary_selection == .none) return;
+    if (dvui.captured(self.data().id)) return;
+    const sel = self.selection;
+    if (sel.empty()) {
+        self.state.primary_region = null;
+        return;
+    }
+    if (self.state.primary_region) |r| {
+        if (r.start == sel.start and r.end == sel.end) return;
+    }
+    if (!dvui.primarySelectionHas()) return;
+    self.state.primary_region = .{ .start = sel.start, .end = sel.end };
+    switch (self.primary_selection) {
+        .laid_out => {
+            // the text was laid out before the selection was known, so it is
+            // collected in the next frame
+            self.state.primary_due = true;
+            dvui.refresh(null, @src(), self.data().id);
+        },
+        .owner => self.primary_selection_due = true,
+        .none => unreachable,
+    }
+}
+
+fn copyFree(_: *TextLayoutWidget, slice: *?[]u8) void {
+    if (slice.*) |s| dvui.currentWindow().arena().free(s);
+    slice.* = null;
 }
 
 pub const AddBoxOptions = struct {
@@ -2423,11 +2505,11 @@ pub fn addBox(self: *TextLayoutWidget, init_opts: AddBoxOptions) ?Box {
     self.data().min_size.w = @max(self.data().min_size.w, min.w + room.width_after);
     self.data().min_size.h = @max(self.data().min_size.h, min.h);
 
-    if (self.copy_sel) |*copying| {
+    for ([_]*?Selection{ &self.copy_sel, &self.primary_sel }) |collecting| if (collecting.*) |*copying| {
         // a copy holds the whole box, as the selection does
         if (copying.start > start and copying.start < end) copying.start = start;
         if (copying.end > start and copying.end < end) copying.end = end;
-    }
+    };
     self.copyPart(init_opts.text);
 
     if (init_opts.mouse == .widget) self.box_rects_new.append(cw.arena(), rect) catch {};
@@ -2590,12 +2672,14 @@ pub fn addTextDone(self: *TextLayoutWidget, opts: Options) void {
     if (self.copy_sel) |_| {
         // we are copying to clipboard and never stopped
         dvui.clipboardTextSet(self.copy_slice orelse "");
-
         self.copy_sel = null;
-        if (self.copy_slice) |cs| {
-            dvui.currentWindow().arena().free(cs);
-        }
-        self.copy_slice = null;
+        self.copyFree(&self.copy_slice);
+    }
+    if (self.primary_sel) |_| {
+        // the selection ends past the text
+        dvui.primarySelectionSet(self.primary_slice orelse "");
+        self.primary_sel = null;
+        self.copyFree(&self.primary_slice);
     }
 
     // handle selection movement
@@ -2630,6 +2714,8 @@ pub fn addTextDone(self: *TextLayoutWidget, opts: Options) void {
         },
         .word_left_right => {},
     }
+
+    self.primaryCheck();
 
     if (self.sel_start_r_new) |start_r| {
         if (!self.state.sel_start_r.equals(start_r)) {
@@ -2989,6 +3075,10 @@ pub fn processEvent(self: *TextLayoutWidget, e: *Event) void {
                     const p = self.data().contentRectScale().pointFromPhysical(me.p);
                     self.sel_move = .{ .mouse = .{ .down_pt = p } };
                     self.scroll_to_cursor = true;
+                    // the selection this starts goes on the primary selection
+                    // even if it is the one put there last, which another
+                    // program may have replaced since
+                    self.state.primary_region = null;
 
                     // a double click selects the word, a triple the line,
                     // and the next click of the run starts again
@@ -3271,6 +3361,51 @@ fn textRunSrc() std.builtin.SourceLocation {
 
 test {
     @import("std").testing.refAllDecls(@This());
+}
+
+test "a selection made in a text layout is put on the primary selection once it is made" {
+    // the testing backend holds a primary selection of its own; another
+    // backend's is the person's, which a test never touches
+    if (dvui.backend.kind != .testing) return error.SkipZigTest;
+    var t = try dvui.testing.init(.{ .window_size = .{ .w = 400, .h = 200 } });
+    defer t.deinit();
+
+    const fns = struct {
+        var primary: []const u8 = "";
+        var buf: [64]u8 = undefined;
+
+        fn frame() !dvui.App.Result {
+            var tl = dvui.textLayout(@src(), .{}, .{ .tag = "primary-text" });
+            tl.addText("abcdefgh ijk", .{});
+            tl.deinit();
+            const text = dvui.primarySelectionText();
+            @memcpy(buf[0..text.len], text);
+            primary = buf[0..text.len];
+            return .ok;
+        }
+    };
+
+    try dvui.testing.settle(fns.frame);
+    const cw = dvui.currentWindow();
+    const r = (try dvui.testing.tagGet("primary-text")).rect;
+
+    // a drag puts the selection there once the button is released
+    _ = try cw.addEventMouseMotion(.{ .pt = .{ .x = r.x + 2, .y = r.y + r.h / 2 } });
+    _ = try cw.addEventMouseButton(.left, .press);
+    try dvui.testing.settle(fns.frame);
+    _ = try cw.addEventMouseMotion(.{ .pt = r.center() });
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqualStrings("", fns.primary);
+    _ = try cw.addEventMouseButton(.left, .release);
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expect(fns.primary.len > 0);
+    try std.testing.expect(std.mem.startsWith(u8, "abcdefgh ijk", fns.primary));
+    try std.testing.expect(fns.primary.len < "abcdefgh ijk".len);
+
+    // and a selection by the keyboard at once
+    try dvui.testing.pressKey(.a, .lcontrol);
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqualStrings("abcdefgh ijk", fns.primary);
 }
 
 test "a double click selects the word and a triple click the line" {

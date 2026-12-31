@@ -122,6 +122,8 @@ pub fn clipboardHasText(_: *@This()) bool {
     return true;
 }
 
+/// Sets the clipboard's text. wio holds text alone, so a copy in several
+/// formats keeps its plain text, and it has no primary selection.
 pub fn clipboardTextSet(self: *@This(), text: []const u8) !void {
     self.window.setClipboardText(text);
 }

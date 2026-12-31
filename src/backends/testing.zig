@@ -8,7 +8,8 @@ arena: std.mem.Allocator = undefined,
 size: dvui.Size.Natural,
 size_pixels: dvui.Size.Physical,
 time: i128 = 0,
-clipboard: ?[]const u8 = null,
+/// The clipboard and the primary selection, held in memory for a test to read
+clipboard: dvui.Clipboard,
 paste_requested: bool = false,
 /// How many times `raise` was called
 raises: u32 = 0,
@@ -47,14 +48,13 @@ pub fn init(opts: InitOptions) TestingBackend {
         .allocator = opts.allocator,
         .size = opts.size,
         .size_pixels = opts.size_pixels,
+        .clipboard = .init(opts.allocator),
     };
 }
 
 pub fn deinit(self: *TestingBackend) void {
     self.fileDialogJoin();
-    if (self.clipboard) |text| {
-        self.allocator.free(text);
-    }
+    self.clipboard.deinit();
     self.* = undefined;
 }
 
@@ -82,8 +82,9 @@ pub fn begin(self: *TestingBackend, arena: std.mem.Allocator) !void {
     if (self.paste_requested) {
         self.paste_requested = false;
 
-        if (self.clipboard) |text| {
-            _ = try dvui.currentWindow().addEventText(.{ .text = self.arena.dupe(u8, text) catch "Paste Error" });
+        if (self.clipboard.hasText()) {
+            const text = self.arena.dupe(u8, self.clipboard.text.items) catch "Paste Error";
+            _ = try dvui.currentWindow().addEventText(.{ .text = text });
         }
     }
 }
@@ -183,16 +184,39 @@ pub fn clipboardPasteRequest(self: *TestingBackend) !void {
 
 /// Whether the clipboard of the backend's own holds text
 pub fn clipboardHasText(self: *TestingBackend) bool {
-    const text = self.clipboard orelse return false;
-    return text.len > 0;
+    return self.clipboard.hasText();
 }
 
 /// Set clipboard content (text only)
 pub fn clipboardTextSet(self: *TestingBackend, text: []const u8) std.mem.Allocator.Error!void {
-    if (self.clipboard) |prev_text| {
-        self.allocator.free(prev_text);
-    }
-    self.clipboard = try self.allocator.dupe(u8, text);
+    try self.clipboard.set(text);
+}
+
+/// Sets the clipboard of the backend's own to one copy in each of `formats`
+pub fn clipboardFormatsSet(self: *TestingBackend, formats: []const dvui.ClipboardFormat) std.mem.Allocator.Error!void {
+    try self.clipboard.setFormats(formats);
+}
+
+/// Returns a copy in the frame's arena of what the clipboard of the backend's
+/// own holds in the format `mime_type`, or null if it holds none in it
+pub fn clipboardFormatGet(self: *TestingBackend, mime_type: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    const data = self.clipboard.get(mime_type) orelse return null;
+    return try self.arena.dupe(u8, data);
+}
+
+/// The backend holds a primary selection of its own, as X11 and Wayland do,
+/// for the tests of what a selection puts there
+pub fn primarySelectionHas(_: *TestingBackend) bool {
+    return true;
+}
+
+pub fn primarySelectionText(self: *TestingBackend) std.mem.Allocator.Error![]const u8 {
+    return try self.arena.dupe(u8, self.clipboard.primary.items);
+}
+
+pub fn primarySelectionSet(self: *TestingBackend, text: []const u8) std.mem.Allocator.Error!void {
+    self.clipboard.primary.clearRetainingCapacity();
+    try self.clipboard.primary.appendSlice(self.allocator, text);
 }
 
 /// Open URL in system browser

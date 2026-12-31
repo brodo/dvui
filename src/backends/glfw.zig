@@ -189,7 +189,8 @@ pub fn clipboardHasText(_: *@This()) bool {
     return true;
 }
 
-/// Set clipboard content (text only)
+/// Set clipboard content (text only). GLFW holds text alone, so a copy in
+/// several formats keeps its plain text, and it has no primary selection.
 pub fn clipboardTextSet(ctx: *@This(), text: []const u8) !void {
     const textZ = try ctx.gpa.dupeSentinel(u8, text, 0);
     zglfw.setClipboardString(ctx.window, textZ);

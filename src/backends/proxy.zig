@@ -204,6 +204,8 @@ pub fn clipboardHasText(_: *ProxyBackend) bool {
     return true;
 }
 
+/// Sets the clipboard's text. The bridge carries text alone, so a copy in
+/// several formats keeps its plain text, and it has no primary selection.
 pub fn clipboardTextSet(_: *ProxyBackend, text: []const u8) !void {
     const b = try bridgeGeneric();
     if (b.clipboard_text_set(bridgeCtx(b), text.ptr, text.len) == 0) {
