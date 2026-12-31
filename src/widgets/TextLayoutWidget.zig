@@ -145,6 +145,29 @@ const State = struct {
     te_focus_on_touchdown: bool = false,
     sel_start_r: Rect = .{},
     sel_end_r: Rect = .{},
+    // AccessKit's count of tree updates during the frame the text runs were
+    // last recorded in
+    textruns_updates: u64 = 0,
+    // true if a run kept last frame may link to the wrong run on its line, so
+    // all runs are built again
+    textruns_rebuild: bool = false,
+};
+
+// A text run as AccessKit was given it, so that a run that has not changed in
+// the next frame keeps its nodes.
+const TextRunKept = struct {
+    // byte of the layout's text the run starts at, which its id follows from
+    byte: usize,
+    // hash of what the run's nodes hold
+    key: u64,
+    // line, which runs share to be linked
+    line: usize,
+    // true if the run is linked to the next run on its line
+    next_linked: bool = false,
+    // true if the run's nodes were kept this frame
+    kept: bool = false,
+    // true if the run was linked to the next run on its line when it was sent
+    sent_next_linked: bool = false,
 };
 
 const cache_layout_debug = false;
@@ -280,6 +303,19 @@ textrun_anchor: ?TextRunSelectionInfo = null,
 textrun_focus: ?TextRunSelectionInfo = null,
 textrun_cursor: ?TextRunSelectionInfo = null,
 textrun_last: ?TextRunSelectionInfo = null,
+// the point the runs' bounds are measured from, the top left of the content if
+// the runs are children of this widget's own node, which moves them by it
+textrun_origin: dvui.Point.Physical = .{},
+// the runs of last frame, by their bytes
+textruns_prev: []const TextRunKept = &.{},
+// index into textruns_prev of the first run not before the current one
+textruns_prev_idx: usize = 0,
+// the runs of this frame
+textruns_new: std.ArrayList(TextRunKept) = .empty,
+// true if the nodes of last frame's runs are still in AccessKit's tree
+textruns_keep: bool = false,
+// true if a kept run links to the wrong run on its line
+textruns_rebuild: bool = false,
 // Did the last textAdd end with a newline?
 newline: bool = false,
 
@@ -550,6 +586,20 @@ pub fn init(self: *TextLayoutWidget, src: std.builtin.SourceLocation, init_opts:
         var cw = dvui.currentWindow();
         self.textrun_parent_prev = cw.accesskit.text_run_parent;
         cw.accesskit.text_run_parent = vp.data().id;
+        if (vp.data().accesskit_node()) |vp_node| {
+            // The runs are placed from the top left of the content, which the
+            // node of the text moves them by, so that they keep their bounds
+            // while the text scrolls.
+            const content = self.data().contentRectScale().r;
+            self.textrun_origin = content.topLeft();
+            AccessKit.nodeSetTransform(vp_node, .{ ._0 = .{ 1, 0, 0, 1, content.x, content.y } });
+            AccessKit.nodeSetBounds(vp_node, .{ .x0 = 0, .y0 = 0, .x1 = content.w, .y1 = content.h });
+        }
+    }
+    if (dvui.accesskit_enabled) {
+        if (dvui.dataGetSlice(null, self.wd.id, "__textruns", []TextRunKept)) |runs| self.textruns_prev = runs;
+        self.textruns_keep = dvui.currentWindow().accesskit.retainedSince(self.state.textruns_updates) and
+            !self.state.textruns_rebuild;
     }
 }
 
@@ -1570,6 +1620,7 @@ fn addTextEx(self: *TextLayoutWidget, text_in: []const u8, action: AddTextExActi
 
         if (end > start) {
             // throw away up to start
+            self.textRunsUnlaid(chunk[0..start]);
             self.bytes_seen += start;
 
             // run start-end
@@ -1581,6 +1632,7 @@ fn addTextEx(self: *TextLayoutWidget, text_in: []const u8, action: AddTextExActi
             chunk = chunk[end..];
         } else {
             // don't need anything or chunk is empty
+            self.textRunsUnlaid(chunk);
             self.bytes_seen += chunk.len;
             return ret;
         }
@@ -1816,35 +1868,34 @@ fn addTextExInner(self: *TextLayoutWidget, text_in: []const u8, action: AddTextE
             const textrun_info: ?AccessKit.TextRunOptions = info: {
                 if (dvui.accesskit_enabled and cw.accesskit.text_run_parent != null) {
                     if (cw.accesskit.nodes.get(cw.accesskit.text_run_parent.?)) |_| {
+                        const bounds = rs.r.offsetNegPoint(self.textrun_origin);
+                        const key = textRunKey(.laid, rtxt, self.line, bounds, font);
+                        const kept = self.textRunKept(self.bytes_seen, key, self.line);
+                        // A run whose nodes are kept gets no node of its own,
+                        // only the id that names them.
                         var text_run_widget = dvui.overlay(textRunSrc(), .{
                             .name = "Text Run",
-                            .role = .text_run,
+                            .role = if (kept) .none else .text_run,
                             .id_extra = self.bytes_seen,
                             .rect = vrect_visible,
                         });
                         defer text_run_widget.deinit();
-                        self.textrun_last = .{ .node_id = text_run_widget.data().id, .pos = self.bytes_seen + end };
-                        if (!self.selection.empty()) {
-                            if (self.textrun_focus == null and self.selection.cursor >= self.bytes_seen and self.selection.cursor < self.bytes_seen + rtxt.len) {
-                                self.textrun_focus = .{ .node_id = text_run_widget.data().id, .pos = self.selection.cursor - self.bytes_seen };
-                            }
-                            if (self.textrun_anchor == null) {
-                                const anchor = if (self.selection.cursor == self.selection.start) self.selection.end else self.selection.start;
-                                if (anchor >= self.bytes_seen and anchor < self.bytes_seen + rtxt.len) {
-                                    self.textrun_anchor = .{ .node_id = text_run_widget.data().id, .pos = anchor - self.bytes_seen };
-                                }
-                            }
-                        }
-                        if (self.textrun_cursor == null and self.selection.cursor >= self.bytes_seen and self.selection.cursor < self.bytes_seen + rtxt.len) {
-                            self.textrun_cursor = .{ .node_id = text_run_widget.data().id, .pos = self.selection.cursor - self.bytes_seen };
-                        }
-                        break :info .{
+                        self.textRunSelection(text_run_widget.data().id, self.bytes_seen, rtxt);
+                        const run: AccessKit.TextRunOptions = .{
                             .node_id = text_run_widget.data().id,
                             .node_parent_id = cw.accesskit.text_run_parent.?,
-                            .controlling_widget_id = if (self.data().options.role.? == .none) cw.accesskit.text_run_parent.? else self.data().id,
+                            .controlling_widget_id = self.textRunControllingId(),
                             .line = self.line,
                             .byte_offset = self.bytes_seen,
+                            .origin = self.textrun_origin,
                         };
+                        if (kept) {
+                            var retained = run;
+                            retained.text = rtxt;
+                            cw.accesskit.textRunRetain(retained);
+                            break :info null;
+                        }
+                        break :info run;
                     }
                 }
                 break :info null;
@@ -2613,7 +2664,9 @@ pub fn addTextDone(self: *TextLayoutWidget, opts: Options) void {
         if (cw.accesskit.nodes.get(text_run_parent)) |parent_node| {
             if (self.bytes_seen == 0 or self.newline) {
                 // No empty text run was created as no text was rendered. Create one here.
-                self.textRunCreateEmpty(if (self.data().options.role.? == .none) cw.accesskit.text_run_parent.? else self.data().id, self.bytes_seen == 0);
+                self.textRunCreateEmpty(self.textRunControllingId(), self.bytes_seen == 0);
+            } else if (self.textruns_new.items.len > 0) {
+                self.textRunLinkLast(false);
             }
 
             if (!self.selection.empty()) {
@@ -2650,13 +2703,135 @@ pub fn textRunCreateEmpty(self: *TextLayoutWidget, controlling_widget: dvui.Id, 
     const empty_space: Rect = .{ .x = self.insert_pt.x, .y = self.insert_pt.y, .w = 1, .h = @max(0, @min(text_height, crect.h - self.insert_pt.y)) };
     var vp = dvui.overlay(if (first_line) textRunSrc() else @src(), .{ .name = "Text Run", .role = .text_run, .rect = empty_space });
     defer vp.deinit();
-    self.textrun_last = .{ .node_id = vp.data().id, .pos = if (self.newline) self.bytes_seen + 1 else self.bytes_seen };
+    self.textrun_last = .{ .node_id = vp.data().id, .pos = 0 };
+    // The empty run is always built, and goes among the runs only for the
+    // links of the run before it.
+    if (self.textruns_new.items.len > 0) self.textRunLinkLast(self.textruns_new.getLast().line == self.line);
     dvui.currentWindow().accesskit.textRunCreateEmpty(
         vp.data().id,
         controlling_widget,
         self.line,
         self.data().contentRectScale().rectToPhysical(empty_space),
+        self.textrun_origin,
     );
+}
+
+/// Returns the id of the widget that takes the events of AccessKit's actions
+/// on the text runs: the widget whose node holds them if this widget has no
+/// role, otherwise this widget.
+fn textRunControllingId(self: *TextLayoutWidget) dvui.Id {
+    const cw = dvui.currentWindow();
+    return if (self.data().options.role.? == .none) cw.accesskit.text_run_parent.? else self.data().id;
+}
+
+const TextRunKind = enum { laid, unlaid };
+
+/// Returns a hash of what the nodes of a text run hold: its `text`, `line`
+/// and `bounds`, and the `font` its characters are measured in.
+fn textRunKey(kind: TextRunKind, text: []const u8, line: usize, bounds: Rect.Physical, font: dvui.Font) u64 {
+    var h: std.hash.Wyhash = .init(@backingInt(kind));
+    h.update(text);
+    h.update(std.mem.asBytes(&line));
+    for ([_]f32{ bounds.x, bounds.y, bounds.w, bounds.h, font.size }) |f| h.update(std.mem.asBytes(&f));
+    h.update(std.mem.sliceTo(&font.family, 0));
+    return h.final();
+}
+
+/// Returns true if the text run that starts at byte `byte` of the text, with
+/// key `key`, was sent in an earlier frame as it is now and its nodes are
+/// still in AccessKit's tree, so that they are kept.  Records the run for the
+/// next frame, and that it links to the run before it if both are on `line`.
+fn textRunKept(self: *TextLayoutWidget, byte: usize, key: u64, line: usize) bool {
+    const prev = self.textruns_prev;
+    while (self.textruns_prev_idx < prev.len and prev[self.textruns_prev_idx].byte < byte) self.textruns_prev_idx += 1;
+    var run: TextRunKept = .{ .byte = byte, .key = key, .line = line };
+    if (self.textruns_keep and self.textruns_prev_idx < prev.len) {
+        const sent = prev[self.textruns_prev_idx];
+        if (sent.byte == byte and sent.key == key) {
+            run.kept = true;
+            run.sent_next_linked = sent.next_linked;
+        }
+    }
+    if (self.textruns_new.items.len > 0) self.textRunLinkLast(self.textruns_new.getLast().line == line);
+    self.textruns_new.append(dvui.currentWindow().arena(), run) catch return false;
+    return run.kept;
+}
+
+/// Records whether the last run recorded links to the one after it.  If the
+/// last run's nodes were kept with another link, all runs are built again next
+/// frame.
+fn textRunLinkLast(self: *TextLayoutWidget, linked: bool) void {
+    const last = &self.textruns_new.items[self.textruns_new.items.len - 1];
+    last.next_linked = linked;
+    if (last.kept and last.sent_next_linked != linked) {
+        self.textruns_rebuild = true;
+        dvui.refresh(null, @src(), self.data().id);
+    }
+}
+
+/// Records where the selection is if it is within the text run with id
+/// `node_id`, which holds `text` from byte `start` of the layout's text.
+fn textRunSelection(self: *TextLayoutWidget, node_id: dvui.Id, start: usize, text: []const u8) void {
+    const at = struct {
+        fn at(id: dvui.Id, run_text: []const u8, byte: usize) TextRunSelectionInfo {
+            const p = AccessKit.piecePosition(run_text, byte);
+            return .{ .node_id = AccessKit.pieceId(id, p.piece), .pos = p.character };
+        }
+    }.at;
+    const end = start + text.len;
+    const cursor = self.selection.cursor;
+    self.textrun_last = at(node_id, text, text.len);
+    if (!self.selection.empty()) {
+        if (self.textrun_focus == null and cursor >= start and cursor < end) {
+            self.textrun_focus = at(node_id, text, cursor - start);
+        }
+        if (self.textrun_anchor == null) {
+            const anchor = if (cursor == self.selection.start) self.selection.end else self.selection.start;
+            if (anchor >= start and anchor < end) {
+                self.textrun_anchor = at(node_id, text, anchor - start);
+            }
+        }
+    }
+    if (self.textrun_cursor == null and cursor >= start and cursor < end) {
+        self.textrun_cursor = at(node_id, text, cursor - start);
+    }
+}
+
+/// Adds a text run for each line of `text`, which starts at `bytes_seen` and
+/// is not laid out, as the lines out of view of a text that is long, so that a
+/// screen reader reads on past what is drawn.
+fn textRunsUnlaid(self: *TextLayoutWidget, text: []const u8) void {
+    if (!dvui.accesskit_enabled or text.len == 0) return;
+    const cw = dvui.currentWindow();
+    const parent = cw.accesskit.text_run_parent orelse return;
+    if (!cw.accesskit.nodes.contains(parent)) return;
+
+    var start: usize = 0;
+    var line_start = self.bytes_seen;
+    while (start < text.len) {
+        const len = AccessKit.runLength(text[start..]);
+        const run_text = text[start..][0..len];
+        const byte = self.bytes_seen + start;
+        // A line out of view is no line of the layout, so it takes a number
+        // of its own from the byte it starts at, which the pieces of a line
+        // that is longer than a run share.
+        const line = std.math.maxInt(usize) - line_start;
+        const key = textRunKey(.unlaid, run_text, line, .{}, .{});
+        const kept = self.textRunKept(byte, key, line);
+        const id = self.data().id.update("unlaid text run").update(std.mem.asBytes(&byte));
+        self.textRunSelection(id, byte, run_text);
+        const run: AccessKit.TextRunOptions = .{
+            .node_id = id,
+            .node_parent_id = parent,
+            .controlling_widget_id = self.textRunControllingId(),
+            .line = line,
+            .byte_offset = byte,
+            .text = run_text,
+        };
+        if (kept) cw.accesskit.textRunRetain(run) else cw.accesskit.textRunAddUnlaid(run);
+        start += len;
+        if (run_text[len - 1] == '\n') line_start = self.bytes_seen + start;
+    }
 }
 
 pub fn touchEditing(self: *TextLayoutWidget) ?*FloatingWidget {
@@ -3043,6 +3218,13 @@ pub fn deinit(self: *TextLayoutWidget) void {
     if (dvui.accesskit_enabled) {
         const cw = dvui.currentWindow();
         cw.accesskit.text_run_parent = self.textrun_parent_prev;
+        self.state.textruns_updates = cw.accesskit.updates;
+        self.state.textruns_rebuild = self.textruns_rebuild;
+        if (self.textruns_new.items.len > 0) {
+            dvui.dataSetSlice(null, self.data().id, "__textruns", self.textruns_new.items);
+        } else if (self.textruns_prev.len > 0) {
+            dvui.dataRemove(null, self.data().id, "__textruns");
+        }
     }
 
     dvui.dataSet(null, self.data().id, "_selection", self.selection.*);

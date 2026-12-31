@@ -413,7 +413,7 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
                 text_info.append(cw.arena(), .{
                     .l = cplen,
                     .w = if (gi.w == 0) nextx - x else gi.w,
-                    .x = std.math.clamp(x - clipped_rect.x, 0, clipped_rect.w),
+                    .x = x - opts.rs.r.x,
                 }) catch {};
             }
         }
@@ -527,7 +527,9 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
     try renderTriangles(tri, texture_atlas);
 
     if (dvui.accesskit_enabled) if (opts.ak_opts) |ak_opts| {
-        cw.accesskit.textRunPopulate(opts.text, ak_opts, &text_info, clipped_rect);
+        // The run's bounds are its whole rect, out of view too, so that they
+        // stay the same while the text scrolls.
+        cw.accesskit.textRunPopulate(opts.text, ak_opts, &text_info, opts.rs.r);
     };
 }
 
