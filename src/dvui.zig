@@ -117,6 +117,7 @@ pub const GridWidget = widgets.GridWidget;
 pub const struct_ui = @import("struct_ui.zig");
 pub const enums = @import("enums.zig");
 pub const easing = @import("easing.zig");
+pub const grapheme = @import("grapheme.zig");
 pub const testing = @import("testing.zig");
 pub const TrackingAutoHashMap = @import("tracking_hash_map.zig").TrackingAutoHashMap;
 pub const PNGEncoder = @import("PNGEncoder.zig");
@@ -375,6 +376,9 @@ pub fn fileDialogWaiting(id: Id) bool {
 
 pub const useLibc = @import("default_options").libc;
 pub const useFreeType = @import("default_options").freetype;
+/// True if text is shaped by HarfBuzz before it is measured and drawn, which
+/// needs FreeType.  Else each code point is drawn with its own glyph.
+pub const useHarfBuzz = useFreeType and @import("default_options").harfbuzz;
 pub const useTinyFileDialogs = @import("default_options").tiny_file_dialogs;
 pub const useTreeSitter = @import("default_options").tree_sitter;
 

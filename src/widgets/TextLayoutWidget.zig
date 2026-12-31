@@ -265,7 +265,9 @@ sel_move: union(enum) {
     char_left_right: struct {
         count: i8 = 0,
         select: bool = true, // false - move cursor, true - change selection
-        buf: [20]u8 = @splat(0), // only used when count < 0
+        // only used when count < 0, the bytes before the cursor, which hold
+        // the grapheme cluster before it, an emoji of several code points too
+        buf: [64]u8 = @splat(0),
     },
 
     // moving cursor up/down
@@ -968,8 +970,8 @@ fn selMoveText(self: *TextLayoutWidget, txt: []const u8, start_idx: usize) void 
                 } else if (cur < start_idx + txt.len) {
                     const newline = txt[cur - start_idx] == '\n';
 
-                    // move cursor one utf8 char right
-                    cur += std.unicode.utf8ByteSequenceLength(txt[cur - start_idx]) catch 1;
+                    // move cursor one grapheme cluster right
+                    cur = start_idx + dvui.grapheme.next(txt, cur - start_idx);
 
                     self.selection.moveCursor(cur, clr.select);
                     if (cur == start_idx + txt.len and !newline) {
@@ -1145,22 +1147,17 @@ fn cursorSeen(self: *TextLayoutWidget) void {
                             self.selection.affinity = .before;
                         }
                     } else {
-                        // move cursor one utf8 char left
-                        cur -|= 1;
-                        while (cur > 0 and oldcur - cur <= clr.buf.len and clr.buf[clr.buf.len + cur - oldcur] & 0xc0 == 0x80) {
-                            // in the middle of a multibyte char
-                            cur -|= 1;
-                        }
+                        // move cursor one grapheme cluster left, found in
+                        // the bytes before the cursor that clr.buf keeps
+                        const have = @min(clr.buf.len, oldcur);
+                        const known = clr.buf[clr.buf.len - have ..];
+                        const at = have - (oldcur - cur);
+                        const p = dvui.grapheme.prev(known[0..at], at);
 
-                        var bail = false;
-                        while ((oldcur - cur) > clr.buf.len or (cur <= oldcur and clr.buf[clr.buf.len + cur - oldcur] & 0xc0 == 0x80)) {
-                            // couldn't get to a good place, so reverse
-                            cur += 1;
-                            bail = true;
-                        }
+                        // couldn't get to a good place
+                        if (at == 0 or known[p] & 0xc0 == 0x80) break;
 
-                        if (bail) break;
-
+                        cur = oldcur - have + p;
                         self.selection.moveCursor(cur, clr.select);
                     }
 
@@ -1733,9 +1730,9 @@ fn addTextExInner(self: *TextLayoutWidget, text_in: []const u8, action: AddTextE
             .ascent_out = &ascent,
         }).size;
 
-        // ensure we always get at least 1 codepoint so we make progress
+        // ensure we always get at least 1 grapheme cluster so we make progress
         if (end == 0) {
-            end = std.unicode.utf8ByteSequenceLength(txt[0]) catch 1;
+            end = dvui.grapheme.next(txt, 0);
             s = font.textSizeEx(txt[0..end], .{ .kerning = self.kerning }).size;
         }
 
@@ -1787,17 +1784,12 @@ fn addTextExInner(self: *TextLayoutWidget, text_in: []const u8, action: AddTextE
 
         // see if selection needs to be updated
 
-        // if the text changed our selection might be in the middle of utf8 chars, so fix it up
-        while (self.selection.start >= self.bytes_seen and self.selection.start < self.bytes_seen + end and txt[self.selection.start - self.bytes_seen] & 0xc0 == 0x80) {
-            self.selection.start += 1;
-        }
-
-        while (self.selection.cursor >= self.bytes_seen and self.selection.cursor < self.bytes_seen + end and txt[self.selection.cursor - self.bytes_seen] & 0xc0 == 0x80) {
-            self.selection.cursor += 1;
-        }
-
-        while (self.selection.end >= self.bytes_seen and self.selection.end < self.bytes_seen + end and txt[self.selection.end - self.bytes_seen] & 0xc0 == 0x80) {
-            self.selection.end += 1;
+        // if the text changed our selection might be in the middle of a
+        // grapheme cluster, so fix it up to the end of it
+        for ([_]*usize{ &self.selection.start, &self.selection.cursor, &self.selection.end }) |pos| {
+            if (pos.* > self.bytes_seen and pos.* < self.bytes_seen + end) {
+                pos.* = self.bytes_seen + dvui.grapheme.boundaryAtOrAfter(txt[0..end], 0, pos.* - self.bytes_seen);
+            }
         }
 
         if (action != .none) {

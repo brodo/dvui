@@ -34,6 +34,11 @@
             .hash = "freetype-2.14.1-alzUkceCqgDRZIP8PnxnNCd8jwfbwY0k1VhlTV2O5Ivo",
             .lazy = true,
         },
+        .harfbuzz = .{
+            .url = "git+https://github.com/allyourcodebase/harfbuzz#f0ef449604b91b6c8114c9e45eb89c268c8b3513",
+            .hash = "harfbuzz-14.4.0-Ip1VAiYQAACn-VyaB8b0cfn4QvbblcAz270gTKMGrL1l",
+            .lazy = true,
+        },
         .raylib = .{
             .url = "git+https://github.com/raysan5/raylib#2dee47282ae75d241759cc35f22e4768dcd092be",
             .hash = "raylib-6.0.0-whq8uM2eNwXVGGNZwCSIfww2flgpamJLoaJ9Tau5lbJa",

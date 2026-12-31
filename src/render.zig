@@ -262,15 +262,22 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
     // this must be synced with Font.textSizeEx()
     const target_fraction = if (cw.snap_to_pixels) 1.0 else target_size / fce.em_height;
 
+    const kerning: bool = opts.kerning orelse cw.kerning;
+    // Render \n, \r as half spaces.  That way if they are part of the
+    // selection, you can see it. This matches Chrome's behavior, although
+    // this is not a universal - Firefox doesn't do this.  Since this is
+    // inside rendering, it doesn't affect text sizing.
+    const pieces_opts: Font.Cache.Entry.PiecesOptions = .{
+        .kerning = kerning,
+        .halfspace = true,
+        .kern_in = opts.kern_in,
+    };
+
     // make sure the cache has all the glyphs we need
     if (opts.kern_in == null) {
         // if kern_in is given, assume we already did this when measuring the text
-        var utf8it = std.unicode.Utf8View.initUnchecked(utf8_text).iterator();
-        while (utf8it.nextCodepoint()) |codepoint| {
-            // see halfspace below
-            const halfspace = (codepoint == '\n' or codepoint == '\r');
-            _ = try fce.glyphInfoGetOrReplacement(cw.gpa, if (halfspace) ' ' else codepoint);
-        }
+        var it = fce.pieces(cw.gpa, utf8_text, pieces_opts);
+        while (try it.next()) |_| {}
     }
 
     // Generate new texture atlas if needed to update glyph uv coords
@@ -285,8 +292,9 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
         },
     };
 
-    // Over allocate the internal buffers assuming each byte is a character
-    var builder = try dvui.Triangles.Builder.init(cw.lifo(), 4 * utf8_text.len, 6 * utf8_text.len);
+    // Over allocate the internal buffers assuming each byte is at most two
+    // glyphs, which shaping may split a character into
+    var builder = try dvui.Triangles.Builder.init(cw.lifo(), 8 * utf8_text.len, 12 * utf8_text.len);
     defer builder.deinit(cw.lifo());
 
     const color = opts.color.opacity(cw.alpha);
@@ -329,59 +337,26 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
     const atlas_size: Size = .{ .w = @floatFromInt(texture_atlas.width), .h = @floatFromInt(texture_atlas.height) };
 
     var bytes_seen: usize = 0;
-    var last_codepoint: u32 = 0;
+    const letter_spacing = fce.em_height * opts.font.letter_spacing;
 
-    const kerning: bool = opts.kerning orelse cw.kerning;
-    var next_kern_idx: u32 = 0;
-    var next_kern_byte: u32 = 0;
-    if (opts.kern_in) |ki| {
-        next_kern_byte = ki[next_kern_idx];
-        next_kern_idx += 1;
-    }
+    var it = fce.pieces(cw.gpa, utf8_text, pieces_opts);
+    while (try it.next()) |piece| {
+        x += if (cw.snap_to_pixels) @round(target_fraction * piece.kern) else target_fraction * piece.kern;
 
-    var i: usize = 0;
-    while (i < opts.text.len) {
-        const cplen = std.unicode.utf8ByteSequenceLength(opts.text[i]) catch unreachable;
-        const codepoint = std.unicode.utf8Decode(opts.text[i..][0..cplen]) catch unreachable;
-
-        // Render \n, \r as half spaces.  That way if they are part of the
-        // selection, you can see it. This matches Chrome's behavior, although
-        // this is not a universal - Firefox doesn't do this.  Since this is
-        // inside rendering, it doesn't affect text sizing.
-        const halfspace = (codepoint == '\n' or codepoint == '\r');
-        var gi = try fce.glyphInfoGetOrReplacement(cw.gpa, if (halfspace) ' ' else codepoint);
-
-        if (halfspace) gi.advance = @round(gi.advance * 0.5);
-
-        if (kerning and last_codepoint != 0 and i >= next_kern_byte) {
-            const kk = fce.kern(last_codepoint, codepoint);
-            x += if (cw.snap_to_pixels) @round(target_fraction * kk) else target_fraction * kk;
-
-            if (opts.kern_in) |ki| {
-                if (next_kern_idx < ki.len) {
-                    next_kern_byte = ki[next_kern_idx];
-                    next_kern_idx += 1;
-                }
-            }
-        }
-
-        const byte_at = i;
-        i += cplen;
-        last_codepoint = codepoint;
-
-        const letter_spacing = fce.em_height * opts.font.letter_spacing;
-        const adv = if (cw.snap_to_pixels) @round(gi.advance + letter_spacing) else gi.advance + letter_spacing;
-
+        const adv = if (cw.snap_to_pixels) @round(piece.advance + letter_spacing) else piece.advance + letter_spacing;
         const nextx = x + adv * target_fraction;
-        const leftx = x + gi.leftBearing * target_fraction;
+        const leftx = if (piece.glyphs.len > 0)
+            x + (piece.glyphs[0].x + piece.glyphs[0].gi.leftBearing) * target_fraction
+        else
+            x;
 
-        if (byte_at >= ul_start and byte_at < ul_end) {
+        if (piece.start >= ul_start and piece.start < ul_end) {
             if (ul_start_x == null) ul_start_x = x;
             ul_end_x = nextx;
         }
 
         if (sel) {
-            bytes_seen += std.unicode.utf8CodepointSequenceLength(codepoint) catch unreachable;
+            bytes_seen = piece.end;
             if (!sel_in and bytes_seen > sel_start and bytes_seen <= sel_end) {
                 // entering selection
                 sel_in = true;
@@ -398,24 +373,35 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
         }
         if (dvui.accesskit_enabled) {
             if (opts.ak_opts) |_| {
+                const one = piece.glyphs.len == 1 and piece.glyphs[0].gi.w != 0;
                 text_info.append(cw.arena(), .{
-                    .l = cplen,
-                    .w = if (gi.w == 0) nextx - x else gi.w,
+                    .l = @intCast(@min(piece.end - piece.start, std.math.maxInt(u8))),
+                    .w = if (one) piece.glyphs[0].gi.w else nextx - x,
                     .x = x - opts.rs.r.x,
                 }) catch {};
             }
         }
 
-        // don't output triangles for a zero-width glyph (space seems to be the only one)
-        if (gi.w > 0) {
+        // a selected character drawn in `sel_text_color` takes no gradient
+        const glyph_col = if (sel_in) sel_col orelse col else col;
+        const gradient = if (sel_in and sel_col != null) null else opts.gradient;
+
+        for (piece.glyphs) |placed| {
+            const gi = placed.gi;
+            // don't output triangles for a zero-width glyph (space seems to be the only one)
+            if (gi.w <= 0) continue;
+            if (builder.vertexes.unusedCapacitySlice().len < 4) break;
+
+            var gx = x + placed.x * target_fraction;
+            if (cw.snap_to_pixels) gx = @round(gx);
+            const gleft = gx + gi.leftBearing * target_fraction;
+            const gtop = start.y + (fce_ascent - gi.topBearing + placed.y) * target_fraction;
+
             const vtx_offset: dvui.Vertex.Index = @intCast(builder.vertexes.items.len);
             var v: Vertex = undefined;
-            // a selected character drawn in `sel_text_color` takes no gradient
-            const glyph_col = if (sel_in) sel_col orelse col else col;
-            const gradient = if (sel_in and sel_col != null) null else opts.gradient;
 
-            v.pos.x = leftx;
-            v.pos.y = start.y + (fce_ascent - gi.topBearing) * target_fraction;
+            v.pos.x = gleft;
+            v.pos.y = gtop;
             v.col = if (gradient) |g| .fromColor(g.sample(gradient_bounds, v.pos).opacity(cw.alpha)) else glyph_col;
             v.uv = gi.uv;
             builder.appendVertex(v);
@@ -424,24 +410,19 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
                 dvui.log.debug(" - x {d} y {d}", .{ v.pos.x, v.pos.y });
             }
 
-            if (opts.debug) {
-                //log.debug("{d} pad {d} minx {d} maxx {d} miny {d} maxy {d} x {d} y {d}", .{ bytes_seen, pad, gi.minx, gi.maxx, gi.miny, gi.maxy, v.pos.x, v.pos.y });
-                //log.debug("{d} pad {d} left {d} top {d} w {d} h {d} advance {d}", .{ bytes_seen, pad, gi.f2_leftBearing, gi.f2_topBearing, gi.f2_w, gi.f2_h, gi.f2_advance });
-            }
-
-            v.pos.x = x + (gi.leftBearing + gi.w) * target_fraction;
-            max_x = v.pos.x;
+            v.pos.x = gx + (gi.leftBearing + gi.w) * target_fraction;
+            max_x = @max(max_x, v.pos.x);
             v.uv[0] = gi.uv[0] + gi.w / atlas_size.w;
             if (gradient) |g| v.col = .fromColor(g.sample(gradient_bounds, v.pos).opacity(cw.alpha));
             builder.appendVertex(v);
 
-            v.pos.y = start.y + (fce_ascent - gi.topBearing + gi.h) * target_fraction;
+            v.pos.y = gtop + gi.h * target_fraction;
             sel_max_y = @max(sel_max_y, v.pos.y);
             v.uv[1] = gi.uv[1] + gi.h / atlas_size.h;
             if (gradient) |g| v.col = .fromColor(g.sample(gradient_bounds, v.pos).opacity(cw.alpha));
             builder.appendVertex(v);
 
-            v.pos.x = leftx;
+            v.pos.x = gleft;
             v.uv[0] = gi.uv[0];
             if (gradient) |g| v.col = .fromColor(g.sample(gradient_bounds, v.pos).opacity(cw.alpha));
             builder.appendVertex(v);

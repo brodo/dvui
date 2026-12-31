@@ -226,6 +226,11 @@ pub fn build(b: *std.Build) !void {
 
     const libc_option = b.option(bool, "libc", "Use libc (default is backend specific)");
     const freetype_option = b.option(bool, "freetype", "Freetype (or stb_truetype if false) for font rendering (default is backend specific)");
+    const harfbuzz_option = b.option(
+        bool,
+        "harfbuzz",
+        "HarfBuzz to shape text, which needs freetype (default is freetype's)",
+    );
     const tiny_file_dialogs_option = b.option(bool, "tiny-file-dialogs", "OS-native file dialogs (default is backend specific)");
     const stb_image_option = b.option(bool, "stb-image", "Build stb_image (default is backend specific, some include stb_image)");
     const no_opt_stb_image = b.option(bool, "no-opt-stb-image", "Build stb_image unoptimized in debug builds, like the rest of the code (by default it's optimized, since unoptimized it's very slow)") orelse false;
@@ -319,6 +324,7 @@ pub fn build(b: *std.Build) !void {
         .vertex_index = vertex_index,
         .libc = libc_option,
         .freetype = freetype_option,
+        .harfbuzz = harfbuzz_option,
         .tiny_file_dialogs = tiny_file_dialogs_option,
         .linux_display_backend = linux_display_backend,
         .stb_image = stb_image_option,
@@ -1206,6 +1212,8 @@ const DvuiModuleOptions = struct {
     libc: ?bool,
     tiny_file_dialogs: ?bool,
     freetype: ?bool,
+    /// shape text with HarfBuzz; null takes the value of `freetype`, which it needs
+    harfbuzz: ?bool = null,
     linux_display_backend: ?LinuxDisplayBackend = null,
     stb_image: ?bool,
     /// build stb_image with the optimize mode's flags, even in debug builds
@@ -1234,6 +1242,7 @@ const DvuiModuleOptions = struct {
         self.libc = self.libc orelse defaults.libc;
         self.tiny_file_dialogs = self.tiny_file_dialogs orelse defaults.tiny_file_dialogs;
         self.freetype = self.freetype orelse defaults.freetype;
+        self.harfbuzz = self.freetype.? and (self.harfbuzz orelse true);
         self.stb_image = self.stb_image orelse defaults.stb_image;
         self.tree_sitter = self.tree_sitter orelse defaults.tree_sitter;
     }
@@ -1254,6 +1263,11 @@ const DvuiModuleOptions = struct {
             bool,
             "freetype",
             self.freetype orelse @panic("makeDefaults: freetype was null"),
+        );
+        ret.addOption(
+            bool,
+            "harfbuzz",
+            self.harfbuzz orelse @panic("makeDefaults: harfbuzz was null"),
         );
         ret.addOption(
             bool,
@@ -1499,6 +1513,21 @@ pub fn addDvuiModule(
         }
     } else {
         dvui_mod.addCSourceFiles(.{ .files = &.{stb_source ++ "stb_truetype_impl.c"}, .flags = stb_flags });
+    }
+
+    if (opts.harfbuzz orelse @panic("harfbuzz was null")) {
+        dvui_translate_c.defineCMacro("DVUI_USE_HARFBUZZ", "1");
+        // HarfBuzz reads the fonts' tables from their bytes, so it is built
+        // without FreeType, which dvui links on its own
+        if (b.lazyDependency("harfbuzz", .{
+            .target = target,
+            .optimize = optimize,
+            .@"enable-freetype" = false,
+        })) |hd| {
+            const lib = hd.artifact("harfbuzz");
+            dvui_translate_c.addIncludePath(lib.getEmittedIncludeTree());
+            dvui_mod.linkLibrary(lib);
+        }
     }
 
     const tfd = opts.tiny_file_dialogs orelse @panic("tiny_file_dialogs was null");
