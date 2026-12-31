@@ -2189,6 +2189,18 @@ pub const AddBoxOptions = struct {
     /// on the next line.  If false, the box flows with the words and goes to
     /// the next line when the rest of the line is too narrow for it.
     block: bool = false,
+
+    /// Who takes the mouse over the box.
+    mouse: Mouse = .widget,
+
+    pub const Mouse = enum {
+        /// The widget drawn in the box, as a button takes its click.
+        widget,
+        /// The layout, as over text: a click puts the cursor at the box's
+        /// nearer end, and a drag selects the box with the text.  A widget
+        /// drawn in the box then only draws.
+        text,
+    };
 };
 
 /// Where `addBox` laid out a box.
@@ -2202,10 +2214,11 @@ pub const Box = struct {
 };
 
 /// Adds a box to the text as one character, and returns where it was laid
-/// out, for the caller to draw a widget there.  The widget takes the mouse and
-/// the focus as any widget does: the layout leaves the mouse over the box, as
-/// it was laid out the frame before, to it, except while the layout holds the
-/// mouse for a selection, which then goes on over the box.
+/// out, for the caller to draw a widget there.  With `mouse` `.widget` the
+/// widget takes the mouse and the focus as any widget does: the layout leaves
+/// the mouse over the box, as it was laid out the frame before, to it, except
+/// while the layout holds the mouse for a selection, which then goes on over
+/// the box.
 ///
 /// The selection and the cursor move over the box as over one character, and
 /// the box is filled with the selection's color when the selection holds it.
@@ -2366,7 +2379,7 @@ pub fn addBox(self: *TextLayoutWidget, init_opts: AddBoxOptions) ?Box {
     }
     self.copyPart(init_opts.text);
 
-    self.box_rects_new.append(cw.arena(), rect) catch {};
+    if (init_opts.mouse == .widget) self.box_rects_new.append(cw.arena(), rect) catch {};
 
     self.bytes_seen = end;
     self.box_before = .{ .start = start, .end = end };
@@ -3400,4 +3413,34 @@ test "a block box has a line of its own as wide as the line, and is selected, co
     try dvui.testing.settle(fns.frame);
     try std.testing.expect(fns.clicked);
     try dvui.testing.expectFocused("block");
+}
+
+test "a click on a box that leaves the mouse to the text puts the cursor at its nearer end" {
+    var t = try dvui.testing.init(.{ .window_size = .{ .w = 300, .h = 200 } });
+    defer t.deinit();
+
+    const fns = struct {
+        var selection: Selection = .{};
+
+        fn frame() !dvui.App.Result {
+            var tl = dvui.textLayout(@src(), .{}, .{ .expand = .horizontal });
+            tl.addText("ab ", .{});
+            if (tl.addBox(.{ .text = "#12", .size = .{ .w = 40, .h = 10 }, .mouse = .text })) |b| {
+                // the box's right half
+                const right = b.rect.plus(.{ .x = b.rect.w / 2 + 4, .w = -b.rect.w / 2 - 4 });
+                var pill = dvui.box(@src(), .{}, .{ .rect = right, .tag = "pill end" });
+                pill.deinit();
+            }
+            tl.addText(" cd", .{});
+            selection = tl.selection.*;
+            tl.deinit();
+            return .ok;
+        }
+    };
+
+    try dvui.testing.settle(fns.frame);
+    try dvui.testing.moveTo("pill end");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqual(Selection{ .start = 6, .end = 6, .cursor = 6, .affinity = .before }, fns.selection);
 }

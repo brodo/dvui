@@ -988,11 +988,9 @@ pub fn textInputRect(self: *SDLBackend, rect: ?dvui.Rect.Natural) void {
 
     if (rect) |r| {
         if (sdl3) {
-            // This is the offset from r.x in window coords, supposed to be the
-            // location of the cursor I think so that the IME window can be put
-            // at the cursor location.  We will use 0 for now, might need to
-            // change it (or how we determine rect) if people are using huge
-            // text entries).
+            // The offset of the cursor from r.x, by which the input method
+            // places its window.  A text entry with the focus asks for the
+            // rect of its caret, so the cursor is at r.x.
             const cursor = 0;
 
             toErr(c.SDL_SetTextInputArea(
@@ -1011,10 +1009,14 @@ pub fn textInputRect(self: *SDLBackend, rect: ?dvui.Rect.Natural) void {
             .w = @trunc(r.w),
             .h = @trunc(r.h),
         });
-        if (sdl3) {
-            toErr(c.SDL_StartTextInput(self.window), "SDL_StartTextInput in textInputRect") catch return;
-        } else {
-            c.SDL_StartTextInput();
+        // the rect moves with the caret as text is typed, and text input is
+        // started once, as it restarts the input method
+        if (self.text_input_rect_last == null) {
+            if (sdl3) {
+                toErr(c.SDL_StartTextInput(self.window), "SDL_StartTextInput in textInputRect") catch return;
+            } else {
+                c.SDL_StartTextInput();
+            }
         }
     } else {
         if (sdl3) {
@@ -2196,7 +2198,7 @@ pub fn addEvent(self: *SDLBackend, win: *dvui.Window, event: c.SDL_Event) !bool 
             if (self.log_events) {
                 log.debug("event TEXTEDITING {s} start {d} len {d} strlen {d}\n", .{ event.edit.text, event.edit.start, event.edit.length, strlen });
             }
-            return try win.addEventText(.{ .text = event.edit.text[0..strlen], .selected = true });
+            return try win.addEventText(.{ .text = event.edit.text[0..strlen], .selected = true, .composing = true });
         },
         if (sdl3) c.SDL_EVENT_MOUSE_MOTION else c.SDL_MOUSEMOTION => {
             const touch = event.motion.which == c.SDL_TOUCH_MOUSEID;
