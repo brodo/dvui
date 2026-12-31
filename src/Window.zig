@@ -1007,6 +1007,8 @@ pub fn addEventKey(self: *Self, event: Event.Key) std.mem.Allocator.Error!bool {
 pub const AddEventTextOptions = struct {
     text: []const u8,
     selected: bool = false,
+    /// True if the text is what an input method composes.  See `Event.Text`.
+    composing: bool = false,
     target_id: ?dvui.Id = null,
 };
 
@@ -1027,6 +1029,7 @@ pub fn addEventText(self: *Self, opts: AddEventTextOptions) std.mem.Allocator.Er
             .text = .{ .action = .{ .value = .{
                 .txt = try self.arena().dupe(u8, opts.text),
                 .selected = opts.selected,
+                .composing = opts.composing,
             } } },
         },
         .target_widgetId = opts.target_id orelse if (self.subwindows.focused()) |sw| sw.focused_widget_id else null,

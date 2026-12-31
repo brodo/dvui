@@ -93,6 +93,25 @@ pub const InitOptions = struct {
     /// dialog presses its default button (see `FloatingWindowWidget.keyUnhandled`).
     pass_enter: bool = false,
 
+    /// Keys the entry leaves unhandled, in each action, with any modifier,
+    /// for what holds it to act on, as a list of completions under the caret
+    /// takes Up, Down, Enter and Tab while it is shown.  The entry neither
+    /// moves the cursor, scrolls nor types for them.  A key that types text
+    /// still sends its text event, which the entry takes.
+    pass_keys: []const dvui.enums.Key = &.{},
+
+    /// Ranges of the text drawn with a style of their own or as a box, which
+    /// the program owns and the entry keeps in step with the text: each edit
+    /// moves the ranges after it, and one within a range of style grows or
+    /// shrinks it.  Text typed at either end of a range is outside it.  A
+    /// range whose text is deleted whole is left empty, at the place of the
+    /// edit, and an undo that brings the text back leaves it empty.  The
+    /// ranges are sorted by `start` and don't overlap.  They are drawn by
+    /// `draw` and `drawText`, unless the entry has a `password_char` or a
+    /// `tree_sitter`.  Marks given with `text_initial` are of that text.  See
+    /// `Mark`.
+    marks: []Mark = &.{},
+
     /// Where the changes made in the entry are kept, to be undone and redone
     /// by the keybinds "undo" and "redo" and by `undo` and `redo`.
     undo: Undo = .{ .internal = .{} },
@@ -119,6 +138,98 @@ pub const InitOptions = struct {
 };
 
 pub const TextEditHistory = dvui.TextEditHistory;
+
+/// A range of the entry's text, `text[start..end]`, drawn with a style of its
+/// own or as a box.  See `InitOptions.marks`.
+pub const Mark = struct {
+    start: usize,
+    end: usize,
+    kind: Kind,
+
+    pub const Kind = union(enum) {
+        /// The text of the range drawn with these options over the entry's,
+        /// as a color of its own or a font with an underline.
+        style: Options,
+
+        /// The text of the range drawn as one box of the layout, which the
+        /// cursor passes whole and an edit changes whole: a key that deletes
+        /// next to it deletes all of it, text typed with the cursor within it
+        /// goes after it, and a selection that ends within it holds all of
+        /// it.  An edit that changes a part of it all the same, as a filter
+        /// may, leaves the range empty and its text plain.  `drawText`
+        /// returns the box, for the program to draw a widget in it.  See
+        /// `TextLayoutWidget.addBox`.
+        box: Box,
+    };
+
+    pub const Box = struct {
+        size: Size,
+        block: bool = false,
+        mouse: TextLayoutWidget.AddBoxOptions.Mouse = .widget,
+    };
+
+    /// True if the range holds no text.
+    pub fn empty(self: Mark) bool {
+        return self.start >= self.end;
+    }
+
+    /// Moves the range for an edit that replaced `start..end` of the text
+    /// with `added` bytes.
+    fn edit(self: *Mark, start: usize, end: usize, added: usize) void {
+        self.* = self.moved(start, end, added);
+    }
+
+    /// The range as an edit that replaced `start..end` of the text with
+    /// `added` bytes leaves it.
+    fn moved(self: Mark, start: usize, end: usize, added: usize) Mark {
+        var m = self;
+        // an edit after the range, or at its end, leaves it
+        if (start >= m.end) return m;
+        // an edit before the range, or at its start, moves it
+        if (end <= m.start) {
+            m.start = m.start - (end - start) + added;
+            m.end = m.end - (end - start) + added;
+            return m;
+        }
+        // a box edited in part, and any range edited whole, is left empty
+        const whole = start <= m.start and end >= m.end;
+        if (whole or m.kind == .box) {
+            m.start = @min(m.start, start);
+            m.end = m.start;
+            return m;
+        }
+        const new_start = if (m.start <= start) m.start else start + added;
+        const new_end = if (m.end >= end) m.end - (end - start) + added else start + added;
+        m.start = new_start;
+        m.end = @max(new_start, new_end);
+        return m;
+    }
+};
+
+/// A box of `InitOptions.marks` that `drawText` laid out.
+pub const MarkBox = struct {
+    /// The index of the mark in `InitOptions.marks`, as an `id_extra` for
+    /// the widget drawn in the box.
+    index: usize,
+    box: TextLayoutWidget.Box,
+};
+
+/// The text an input method composes, `start..end` of the entry's text, if
+/// `active`.
+const Composition = struct {
+    active: bool = false,
+    start: usize = 0,
+    end: usize = 0,
+
+    /// Moves the text composed as `Mark.moved` moves a range of style.
+    fn edit(self: *Composition, start: usize, end: usize, added: usize) void {
+        if (!self.active) return;
+        const m: Mark = .{ .start = self.start, .end = self.end, .kind = .{ .style = .{} } };
+        const moved = m.moved(start, end, added);
+        self.start = moved.start;
+        self.end = moved.end;
+    }
+};
 
 wd: WidgetData,
 prevClip: Rect.Physical = undefined,
@@ -151,6 +262,15 @@ history_paused: bool = false,
 history_sel_before: ?TextEditHistory.Selection = null,
 /// Set by `paste` until the text pasted arrives, which is a step of its own.
 paste_pending: *bool = undefined,
+/// The text an input method composes, from frame to frame.
+composition: *Composition = undefined,
+
+/// Where `drawText` is in the text: whether it started, the byte it fed the
+/// layout up to, the first mark it has not passed, and whether it is done.
+draw_started: bool = false,
+draw_pos: usize = 0,
+draw_mark: usize = 0,
+draw_done: bool = false,
 
 /// It's expected to call this when `self` is `undefined`
 pub fn init(self: *TextEntryWidget, src: std.builtin.SourceLocation, init_opts: InitOptions, opts: Options) void {
@@ -224,6 +344,9 @@ pub fn init(self: *TextEntryWidget, src: std.builtin.SourceLocation, init_opts: 
     self.data().register();
 
     self.paste_pending = dvui.dataGetPtrDefault(null, self.data().id, "_paste_pending", bool, false);
+    self.composition = dvui.dataGetPtrDefault(null, self.data().id, "_composition", Composition, .{});
+    // a text the program changed or shortened ends the composition
+    if (self.composition.end > self.len) self.composition.* = .{};
     self.history = switch (init_opts.undo) {
         .none => null,
         .history => |h| h,
@@ -328,6 +451,9 @@ pub fn init(self: *TextEntryWidget, src: std.builtin.SourceLocation, init_opts: 
 
     if (dvui.firstFrame(self.data().id)) {
         if (init_opts.text_initial) |ti| {
+            // the marks are of the text set
+            self.init_opts.marks = &.{};
+            defer self.init_opts.marks = init_opts.marks;
             self.textSet(ti, false);
             self.textLayout.selection.moveCursor(0, false); // keep from scrolling to the bottom
         }
@@ -393,9 +519,89 @@ pub fn processEvents(self: *TextEntryWidget) void {
     }
 }
 
+/// Draws the text, with each box of `InitOptions.marks` empty but for the
+/// selection's fill.  To draw a widget in each box, call `drawBeforeText`,
+/// `drawText` until it returns null, and `drawAfterText` instead.
 pub fn draw(self: *TextEntryWidget) void {
     self.drawBeforeText();
+    while (self.drawText()) |_| {}
+    self.drawAfterText();
+}
 
+/// Feeds the text to the layout up to the next box of `InitOptions.marks`,
+/// lays the box out, and returns it, for the program to draw a widget in it
+/// before it calls `drawText` again; the layout is the parent and the clip is
+/// the layout's.  Returns null once all the text is laid out, after which
+/// `drawAfterText` is called.  A box the layout skips, as `cache_layout` does
+/// to one outside the text shown, is not returned.
+pub fn drawText(self: *TextEntryWidget) ?MarkBox {
+    if (self.draw_done) return null;
+    if (!self.draw_started) {
+        self.draw_started = true;
+        if (self.drawTextWhole()) {
+            self.draw_done = true;
+            return null;
+        }
+    }
+
+    const base = self.data().options.strip();
+    const marks = self.init_opts.marks;
+    const comp = self.composition.*;
+    while (self.draw_pos < self.len) {
+        const pos = self.draw_pos;
+        // the first mark that holds text at or after pos
+        while (self.draw_mark < marks.len) : (self.draw_mark += 1) {
+            const m = marks[self.draw_mark];
+            if (!m.empty() and m.end > pos) break;
+        }
+        var piece_end = self.len;
+        var opts = base;
+        if (self.draw_mark < marks.len) {
+            const m = marks[self.draw_mark];
+            if (m.start <= pos) {
+                switch (m.kind) {
+                    .box => |b| if (m.start == pos and m.end <= self.len) {
+                        self.draw_pos = m.end;
+                        const index = self.draw_mark;
+                        self.draw_mark += 1;
+                        const laid = self.textLayout.addBox(.{
+                            .text = self.text[m.start..m.end],
+                            .size = b.size,
+                            .block = b.block,
+                            .mouse = b.mouse,
+                        });
+                        if (laid) |box| return .{ .index = index, .box = box };
+                        continue;
+                    },
+                    .style => |s| opts = base.override(s),
+                }
+                piece_end = @min(piece_end, m.end);
+            } else {
+                piece_end = @min(piece_end, m.start);
+            }
+        }
+        if (comp.active and comp.start < comp.end) {
+            if (comp.start <= pos and pos < comp.end) {
+                opts.font = opts.fontGet().withUnderline(.{});
+                piece_end = @min(piece_end, comp.end);
+            } else if (comp.start > pos) {
+                piece_end = @min(piece_end, comp.start);
+            }
+        }
+        self.textLayout.addText(self.text[pos..piece_end], opts);
+        self.draw_pos = piece_end;
+    }
+
+    self.textLayout.addTextDone(base);
+    self.draw_done = true;
+    return null;
+}
+
+/// Feeds the text to the layout whole where it has no marks of its own to
+/// draw: an empty entry's placeholder, a password and a text that is
+/// highlighted by `tree_sitter`.  Returns true if it fed all of it and called
+/// `addTextDone`.
+fn drawTextWhole(self: *TextEntryWidget) bool {
     if (self.len == 0) {
         if (self.init_opts.placeholder) |placeholder| {
             if (self.data().accesskit_node()) |ak_node| {
@@ -483,8 +689,7 @@ pub fn draw(self: *TextEntryWidget) void {
             sel.end = send.?;
         }
 
-        self.drawAfterText();
-        return;
+        return true;
     }
 
     // syntax highlighting
@@ -526,16 +731,11 @@ pub fn draw(self: *TextEntryWidget) void {
             }
 
             self.textLayout.addTextDone(normal_opts);
-            self.drawAfterText();
-            return;
+            return true;
         }
     }
 
-    // simple text
-    self.textLayout.addText(self.text[0..self.len], self.data().options.strip());
-    self.textLayout.addTextDone(self.data().options.strip());
-
-    self.drawAfterText();
+    return false;
 }
 
 pub fn drawBeforeText(self: *TextEntryWidget) void {
@@ -561,6 +761,12 @@ pub fn drawAfterText(self: *TextEntryWidget) void {
     const focused = !self.init_opts.disabled and self.data().id == dvui.focusedWidgetId();
     if (focused) {
         self.drawCursor();
+        // an input method places its window by the caret, which drawBeforeText
+        // didn't know yet
+        if (self.caretRect()) |r| {
+            const shown = r.intersect(self.data().borderRectScale().r.toNatural());
+            if (!shown.empty()) dvui.wantTextInput(shown);
+        }
     }
 
     dvui.clipSet(self.prevClip);
@@ -568,6 +774,29 @@ pub fn drawAfterText(self: *TextEntryWidget) void {
     if (focused) {
         self.data().focusBorderAlways();
     }
+}
+
+/// Returns the caret's rect on the screen, in natural pixels, as the text was
+/// laid out this frame, also while the caret blinks off and while the entry
+/// has no focus, for a window to be placed beside it, as a list of
+/// completions under the caret is.  It is outside the entry where the caret
+/// is scrolled out of view.  Returns null before the text is laid out, so
+/// before `draw` or `drawText` is done.
+pub fn caretRect(self: *TextEntryWidget) ?Rect.Natural {
+    if (!self.textLayout.add_text_done) return null;
+    const caret = dvui.themeGet().caret;
+    var r = self.textLayout.cursor_rect.plus(.{ .x = -caret.width / 2 });
+    r.w = caret.width;
+    return self.textLayout.screenRectScale(r).r.toNatural();
+}
+
+/// Returns the text an input method composes, as a range of the text, which
+/// is drawn underlined, or null if there is none.  It is in the text, which
+/// the program may leave unread until the input method commits it.
+pub fn composing(self: *const TextEntryWidget) ?TextLayoutWidget.Region {
+    const c = self.composition.*;
+    if (!c.active) return null;
+    return .{ .start = c.start, .end = c.end };
 }
 
 /// A change of the caret this much before its time is taken as due, since the
@@ -646,13 +875,68 @@ pub fn minSizeForChild(self: *TextEntryWidget, s: Size) void {
     self.data().minSizeMax(self.data().options.padSize(s));
 }
 
+/// Tells the entry that `start..end` of the text is about to be removed, for
+/// `cache_layout` and to move `InitOptions.marks`.  A program that edits the
+/// text's buffer itself calls it, or `textChangedAdded`, for each edit.
 pub fn textChangedRemoved(self: *TextEntryWidget, start: usize, end: usize) void {
+    self.marksEdit(start, end, 0);
     self.textChanged(start, end, @as(i64, @intCast(start)) - @as(i64, @intCast(end)));
 }
 
-// Inserting text is at a single point in the previous frame's indexing.
+/// Tells the entry that `added` bytes are inserted at `pos` of the text, as
+/// `textChangedRemoved` does for a removal.  Inserting text is at a single
+/// point in the previous frame's indexing.
 pub fn textChangedAdded(self: *TextEntryWidget, pos: usize, added: usize) void {
+    self.marksEdit(pos, pos, added);
     self.textChanged(pos, pos, @intCast(added));
+}
+
+/// Moves `InitOptions.marks` and the text composed for an edit that
+/// replaces `start..end` of the text with `added` bytes.
+fn marksEdit(self: *TextEntryWidget, start: usize, end: usize, added: usize) void {
+    for (self.init_opts.marks) |*m| m.edit(start, end, added);
+    self.composition.edit(start, end, added);
+}
+
+/// Widens a selection that ends within a box of `InitOptions.marks` to hold
+/// all of it, and moves a cursor within one after it, so an edit changes a
+/// box whole.
+fn selectionSnap(self: *TextEntryWidget) void {
+    const sel = self.textLayout.selectionGet(self.len);
+    for (self.init_opts.marks) |m| {
+        if (m.kind != .box or m.empty()) continue;
+        if (sel.empty()) {
+            if (sel.cursor > m.start and sel.cursor < m.end) sel.moveCursor(m.end, false);
+            continue;
+        }
+        if (sel.start > m.start and sel.start < m.end) {
+            if (sel.cursor == sel.start) sel.cursor = m.start;
+            sel.start = m.start;
+        }
+        if (sel.end > m.start and sel.end < m.end) {
+            if (sel.cursor == sel.end) sel.cursor = m.end;
+            sel.end = m.end;
+        }
+    }
+}
+
+/// Selects the box of `InitOptions.marks` just before the cursor, or after it
+/// if `after`, so that a key that deletes next to a box deletes all of it.
+/// Does nothing if the selection is not empty or no box is there.
+fn selectBoxBeside(self: *TextEntryWidget, after: bool) void {
+    const sel = self.textLayout.selectionGet(self.len);
+    if (!sel.empty()) return;
+    for (self.init_opts.marks) |m| {
+        if (m.kind != .box or m.empty()) continue;
+        if (after and m.start == sel.cursor) {
+            sel.end = m.end;
+            return;
+        }
+        if (!after and m.end == sel.cursor) {
+            sel.start = m.start;
+            return;
+        }
+    }
 }
 
 // Only needed when cache_layout is true.  We are maintaining an interval of
@@ -743,6 +1027,8 @@ fn textInsert(self: *TextEntryWidget, text: []const u8, selected: bool, kind: Te
     // strip out carriage returns, which we get from copy/paste on windows
     const new = without(text, '\r');
 
+    // an undo puts back the bytes it took, boxes or not
+    if (!self.history_paused) self.selectionSnap();
     var sel = self.textLayout.selectionGet(self.len);
     var insert_kind = kind;
     if (!sel.empty()) {
@@ -861,6 +1147,8 @@ pub fn filterIn(self: *TextEntryWidget, filter_chars: []const u8) void {
     const n = self.len;
     while (i < n) {
         if (std.mem.findScalar(u8, filter_chars, self.text[i]) == null) {
+            // the byte at i is at j of the text as it is filtered so far
+            self.marksEdit(j, j + 1, 0);
             self.len -= 1;
             var sel = self.textLayout.selection;
             if (sel.start > i) sel.start -= 1;
@@ -894,6 +1182,7 @@ pub fn filterOut(self: *TextEntryWidget, needle: []const u8) void {
     const n = self.len;
     while (i < n) {
         if (std.mem.startsWith(u8, self.text[i..], needle)) {
+            self.marksEdit(j, j + needle.len, 0);
             self.len -= needle.len;
             var sel = self.textLayout.selection;
             if (sel.start > i) sel.start -= needle.len;
@@ -971,6 +1260,7 @@ pub fn setLen(self: *TextEntryWidget, newlen: usize) void {
 
 pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
     if (self.init_opts.disabled) return;
+    if (e.evt == .key and std.mem.findScalar(dvui.enums.Key, self.init_opts.pass_keys, e.evt.key.code) != null) return;
     // scroll gets first crack, because it is logically outside the text area
     self.scroll.scroll.?.processEvent(e);
     if (e.handled) return;
@@ -1160,6 +1450,8 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                 .backspace => {
                     if (ke.action == .down or ke.action == .repeat) {
                         e.handle(@src(), self.data());
+                        self.selectionSnap();
+                        self.selectBoxBeside(false);
                         var sel = self.textLayout.selectionGet(self.len);
                         if (!sel.empty()) {
                             // just delete selection
@@ -1233,6 +1525,8 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                 .delete => {
                     if (ke.action == .down or ke.action == .repeat) {
                         e.handle(@src(), self.data());
+                        self.selectionSnap();
+                        self.selectBoxBeside(true);
                         var sel = self.textLayout.selectionGet(self.len);
                         if (!sel.empty()) {
                             // just delete selection
@@ -1320,6 +1614,10 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                 .value => |set| {
                     e.handle(@src(), self.data());
                     const new = std.mem.sliceTo(set.txt, 0);
+                    if (set.composing or self.composition.active) {
+                        self.compose(new, set.composing);
+                        return;
+                    }
                     // a paste is a step of its own, even of one character
                     const kind: TextEditHistory.Kind = if (self.paste_pending.*) .other else typedKind(new);
                     self.paste_pending.* = false;
@@ -1509,6 +1807,25 @@ pub fn pastePrimary(self: *TextEntryWidget) void {
     self.insertLines(dvui.primarySelectionText(), false, .other);
 }
 
+/// Puts `new` in place of the text an input method composes, or of the
+/// selection where there is none, as the text composed if `composing` and as
+/// the text the input method commits if not.  An empty `new` ends the
+/// composition with no text, as an input method cancels it.
+fn compose(self: *TextEntryWidget, new: []const u8, composing_now: bool) void {
+    const c = self.composition;
+    const sel = self.textLayout.selectionGet(self.len);
+    if (c.active) {
+        sel.start = c.start;
+        sel.end = c.end;
+        sel.cursor = c.end;
+    }
+    c.* = .{};
+    self.selectionSnap();
+    const from = sel.start;
+    self.insertLines(new, false, typedKind(new));
+    if (composing_now and sel.cursor > from) c.* = .{ .active = true, .start = from, .end = sel.cursor };
+}
+
 /// Insert `text` at the cursor, told to the history as `kind`; a single
 /// line leaves out the newlines.
 fn insertLines(self: *TextEntryWidget, text: []const u8, selected: bool, kind: TextEditHistory.Kind) void {
@@ -1532,6 +1849,7 @@ fn without(text: []const u8, char: u8) []const u8 {
 }
 
 pub fn cut(self: *TextEntryWidget) void {
+    self.selectionSnap();
     var sel = self.textLayout.selectionGet(self.len);
     if (!sel.empty()) {
         // copy selection to clipboard
@@ -2753,4 +3071,283 @@ test "Mac's keys: Option+Page Down moves the cursor, Page Down alone scrolls" {
     try MoveTest.press(.page_down, .none);
     try MoveTest.expectCursor(0);
     try std.testing.expect(MoveTest.scroll_y > 0);
+}
+
+test "the caret's rect follows the text as it is typed and scrolled, and the input method's rect is the caret's" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    const Local = struct {
+        var caret: ?Rect.Natural = null;
+        var input: ?Rect.Natural = null;
+        var entry_rect: Rect.Natural = .{};
+        var cursor: ?usize = null;
+
+        fn frame() !dvui.App.Result {
+            var entry: TextEntryWidget = undefined;
+            entry.init(@src(), .{}, .{ .tag = "entry" });
+            defer entry.deinit();
+            if (cursor) |c| entry.textLayout.selection.moveCursor(c, false);
+            if (cursor != null) entry.textLayout.scroll_to_cursor = true;
+            cursor = null;
+            entry.processEvents();
+            try std.testing.expectEqual(null, entry.caretRect());
+            entry.draw();
+            caret = entry.caretRect();
+            input = dvui.currentWindow().textInputRequested();
+            entry_rect = entry.data().borderRectScale().r.toNatural();
+            return .ok;
+        }
+    };
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.tab, .none);
+    try dvui.testing.settle(Local.frame);
+    const empty = Local.caret.?;
+    try std.testing.expect(Local.entry_rect.contains(empty.topLeft()));
+
+    try dvui.testing.writeText("abc");
+    try dvui.testing.settle(Local.frame);
+    const typed = Local.caret.?;
+    try std.testing.expect(typed.x > empty.x);
+    try std.testing.expectEqual(empty.y, typed.y);
+    try std.testing.expectEqual(typed.x, Local.input.?.x);
+    try std.testing.expectEqual(typed.h, Local.input.?.h);
+
+    // a text longer than the entry scrolls, and the caret stays in view
+    for (0..10) |_| try dvui.testing.writeText("abcdefghij");
+    try dvui.testing.settle(Local.frame);
+    const scrolled = Local.caret.?;
+    try std.testing.expect(scrolled.x <= Local.entry_rect.x + Local.entry_rect.w);
+    try std.testing.expect(scrolled.x > typed.x);
+    try std.testing.expect(Local.entry_rect.contains(Local.input.?.topLeft()));
+
+    // back at the start, the text scrolls back
+    Local.cursor = 0;
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectApproxEqAbs(empty.x, Local.caret.?.x, 0.01);
+}
+
+test "marks move with what is typed, and a box is passed, typed beside and deleted whole" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    const Local = struct {
+        var marks = [_]Mark{
+            .{ .start = 0, .end = 2, .kind = .{ .style = .{ .color_text = .{ .color = .red } } } },
+            .{ .start = 3, .end = 6, .kind = .{ .box = .{ .size = .{ .w = 30, .h = 10 } } } },
+        };
+        var cursor: ?usize = null;
+        var text: []const u8 = "";
+        var box: ?MarkBox = null;
+
+        fn frame() !dvui.App.Result {
+            var entry: TextEntryWidget = undefined;
+            entry.init(@src(), .{ .text_initial = "ab #12 cd", .marks = &marks }, .{ .tag = "entry" });
+            defer entry.deinit();
+            if (cursor) |c| entry.textLayout.selection.moveCursor(c, false);
+            cursor = null;
+            entry.processEvents();
+            entry.drawBeforeText();
+            box = null;
+            while (entry.drawText()) |b| {
+                box = b;
+                var pill = dvui.box(@src(), .{}, .{ .rect = b.box.rect, .id_extra = b.index });
+                pill.deinit();
+            }
+            entry.drawAfterText();
+            text = entry.textGet();
+            return .ok;
+        }
+
+        fn typeAt(at: usize, txt: []const u8) !void {
+            cursor = at;
+            try dvui.testing.settle(frame);
+            try dvui.testing.writeText(txt);
+            try dvui.testing.settle(frame);
+        }
+
+        fn expectMarks(style: [2]usize, box_range: [2]usize) !void {
+            try std.testing.expectEqual(style, [2]usize{ marks[0].start, marks[0].end });
+            try std.testing.expectEqual(box_range, [2]usize{ marks[1].start, marks[1].end });
+        }
+    };
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.tab, .none);
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqual(1, Local.box.?.index);
+    try std.testing.expectEqual(30, Local.box.?.box.rect.w);
+
+    // text typed at a range's start is before it, and within it is in it
+    try Local.typeAt(0, "x");
+    try std.testing.expectEqualStrings("xab #12 cd", Local.text);
+    try Local.expectMarks(.{ 1, 3 }, .{ 4, 7 });
+    try Local.typeAt(2, "y");
+    try std.testing.expectEqualStrings("xayb #12 cd", Local.text);
+    try Local.expectMarks(.{ 1, 4 }, .{ 5, 8 });
+    // at its end it is after it
+    try Local.typeAt(4, "w");
+    try std.testing.expectEqualStrings("xaybw #12 cd", Local.text);
+    try Local.expectMarks(.{ 1, 4 }, .{ 6, 9 });
+
+    // the cursor passes the box as one character
+    Local.cursor = 6;
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.right, .none);
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.writeText("z");
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("xaybw #12z cd", Local.text);
+    try Local.expectMarks(.{ 1, 4 }, .{ 6, 9 });
+
+    // a Backspace after the box deletes all of it
+    Local.cursor = 9;
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.backspace, .none);
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("xaybw z cd", Local.text);
+    try std.testing.expect(Local.marks[1].empty());
+    try std.testing.expectEqual(null, Local.box);
+    try Local.expectMarks(.{ 1, 4 }, .{ 6, 6 });
+}
+
+test "a cursor within a box types after it, and Delete before a box deletes all of it" {
+    var marks = [_]Mark{.{ .start = 2, .end = 5, .kind = .{ .box = .{ .size = .{ .w = 30, .h = 10 } } } }};
+    var m = marks[0];
+    try std.testing.expectEqual(Mark{ .start = 2, .end = 5, .kind = m.kind }, m.moved(5, 5, 1));
+    try std.testing.expectEqual(Mark{ .start = 3, .end = 6, .kind = m.kind }, m.moved(2, 2, 1));
+    try std.testing.expectEqual(Mark{ .start = 2, .end = 2, .kind = m.kind }, m.moved(3, 4, 0));
+    try std.testing.expectEqual(Mark{ .start = 1, .end = 1, .kind = m.kind }, m.moved(1, 6, 0));
+    m.kind = .{ .style = .{} };
+    try std.testing.expectEqual(Mark{ .start = 2, .end = 4, .kind = m.kind }, m.moved(3, 4, 0));
+    try std.testing.expectEqual(Mark{ .start = 2, .end = 3, .kind = m.kind }, m.moved(3, 6, 0));
+    try std.testing.expectEqual(Mark{ .start = 1, .end = 3, .kind = m.kind }, m.moved(1, 3, 0));
+
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    const Local = struct {
+        var ms: []Mark = &.{};
+        var cursor: ?usize = null;
+        var text: []const u8 = "";
+
+        fn frame() !dvui.App.Result {
+            var entry: TextEntryWidget = undefined;
+            entry.init(@src(), .{ .text_initial = "a [b] c", .marks = ms }, .{ .tag = "entry" });
+            defer entry.deinit();
+            if (cursor) |c| entry.textLayout.selection.cursor = c;
+            if (cursor) |c| entry.textLayout.selection.start = c;
+            if (cursor) |c| entry.textLayout.selection.end = c;
+            cursor = null;
+            entry.processEvents();
+            entry.draw();
+            text = entry.textGet();
+            return .ok;
+        }
+    };
+    Local.ms = &marks;
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.tab, .none);
+    try dvui.testing.settle(Local.frame);
+
+    // a cursor set within the box, and typed at before the layout moved it
+    Local.cursor = 3;
+    try dvui.testing.writeText("x");
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("a [b]x c", Local.text);
+
+    Local.cursor = 2;
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.delete, .none);
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("a x c", Local.text);
+    try std.testing.expect(marks[0].empty());
+}
+
+test "the text an input method composes replaces itself until it is committed" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    const Local = struct {
+        var text: []const u8 = "";
+        var composed: ?TextLayoutWidget.Region = null;
+        var selection: TextLayoutWidget.Selection = .{};
+
+        fn frame() !dvui.App.Result {
+            var entry: TextEntryWidget = undefined;
+            entry.init(@src(), .{ .text_initial = "ab" }, .{ .tag = "entry" });
+            defer entry.deinit();
+            entry.processEvents();
+            entry.draw();
+            text = entry.textGet();
+            composed = entry.composing();
+            selection = entry.textLayout.selection.*;
+            return .ok;
+        }
+
+        fn compose(txt: []const u8) !void {
+            _ = try dvui.currentWindow().addEventText(.{ .text = txt, .selected = true, .composing = true });
+            try dvui.testing.settle(frame);
+        }
+    };
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.tab, .none);
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.right, .none);
+    try dvui.testing.pressKey(.right, .none);
+    try dvui.testing.settle(Local.frame);
+
+    try Local.compose("k");
+    try std.testing.expectEqualStrings("abk", Local.text);
+    try std.testing.expectEqual(TextLayoutWidget.Region{ .start = 2, .end = 3 }, Local.composed.?);
+    // it is not selected, and the caret is after it
+    const sel = Local.selection;
+    try std.testing.expectEqual([3]usize{ 3, 3, 3 }, [3]usize{ sel.start, sel.end, sel.cursor });
+
+    try Local.compose("ka");
+    try std.testing.expectEqualStrings("abka", Local.text);
+    try std.testing.expectEqual(TextLayoutWidget.Region{ .start = 2, .end = 4 }, Local.composed.?);
+
+    try dvui.testing.writeText("\u{304b}");
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("ab\u{304b}", Local.text);
+    try std.testing.expectEqual(null, Local.composed);
+
+    // one that is cancelled leaves nothing
+    try Local.compose("n");
+    try Local.compose("");
+    try std.testing.expectEqualStrings("ab\u{304b}", Local.text);
+    try std.testing.expectEqual(null, Local.composed);
+}
+
+test "keys passed are left to what holds the entry" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    const Local = struct {
+        var passed: usize = 0;
+        var text: []const u8 = "";
+
+        fn frame() !dvui.App.Result {
+            var entry: TextEntryWidget = undefined;
+            entry.init(@src(), .{ .multiline = true, .text_initial = "a\nb", .pass_keys = &.{ .up, .tab } }, .{
+                .tag = "entry",
+            });
+            defer entry.deinit();
+            entry.processEvents();
+            entry.draw();
+            text = entry.textGet();
+            for (dvui.events()) |*e| {
+                if (e.handled or e.evt != .key or e.evt.key.action != .down) continue;
+                if (e.evt.key.code == .up or e.evt.key.code == .tab) {
+                    e.handle(@src(), entry.data());
+                    passed += 1;
+                }
+            }
+            return .ok;
+        }
+    };
+    try dvui.testing.settle(Local.frame);
+    dvui.focusWidget(dvui.tagGet("entry").?.id, null, null);
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.up, .none);
+    try dvui.testing.pressKey(.tab, .none);
+    try dvui.testing.pressKey(.down, .none);
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqual(2, Local.passed);
+    try dvui.testing.expectFocused("entry");
 }

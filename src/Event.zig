@@ -62,6 +62,12 @@ pub const Text = struct {
         value: struct {
             txt: []u8,
             selected: bool,
+            /// True if the text is what an input method composes, not yet
+            /// committed: it replaces the text composed before it, and the
+            /// next text that is not composing replaces it in turn.  A
+            /// backend sets `selected` too, so that a widget that knows no
+            /// composition replaces it as its selection.
+            composing: bool = false,
         },
         selection: Selection,
     };
