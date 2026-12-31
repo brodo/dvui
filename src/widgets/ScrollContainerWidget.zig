@@ -108,6 +108,8 @@ pub fn init(self: *ScrollContainerWidget, src: std.builtin.SourceLocation, io_sc
         .given => {},
     }
 
+    self.accessScroll();
+
     self.data().borderAndBackground(.{});
 
     self.prevClip = dvui.clip(self.data().contentRectScale().r);
@@ -127,6 +129,28 @@ pub fn init(self: *ScrollContainerWidget, src: std.builtin.SourceLocation, io_sc
 
     dvui.parentSet(self.widget());
     self.parentScroll = scrollSet(self);
+}
+
+/// Tells AccessKit how far the container is scrolled in each direction it
+/// scrolls in, and how far it can scroll, in natural pixels, and that it clips
+/// its children.  The values go on the node of the scroll area around it if
+/// there is one, as that node is the scroll view, and on its own node if not.
+fn accessScroll(self: *ScrollContainerWidget) void {
+    if (!dvui.accesskit_enabled) return;
+    const AccessKit = dvui.AccessKit;
+    const area_node = if (self.init_opts.scroll_area) |sa| sa.data().accesskit_node() else null;
+    const ak_node = area_node orelse self.data().accesskit_node() orelse return;
+    AccessKit.nodeSetClipsChildren(ak_node);
+    if (self.si.horizontal != .none) {
+        AccessKit.nodeSetScrollX(ak_node, self.si.viewport.x);
+        AccessKit.nodeSetScrollXMin(ak_node, 0);
+        AccessKit.nodeSetScrollXMax(ak_node, self.si.scrollMax(.horizontal));
+    }
+    if (self.si.vertical != .none) {
+        AccessKit.nodeSetScrollY(ak_node, self.si.viewport.y);
+        AccessKit.nodeSetScrollYMin(ak_node, 0);
+        AccessKit.nodeSetScrollYMax(ak_node, self.si.scrollMax(.vertical));
+    }
 }
 
 pub fn matchEvent(self: *ScrollContainerWidget, e: *Event) bool {
@@ -772,4 +796,42 @@ test {
     _ = processEventsAfter;
     _ = processEventAfter;
     _ = deinit;
+}
+
+test "an access event scrolls a row that is out of view into view" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    const T = struct {
+        var row_id: ?dvui.Id = null;
+        var row_visible = false;
+        var scrolled: f32 = 0;
+
+        fn frame() !dvui.App.Result {
+            var scroll = dvui.scrollArea(@src(), .{}, .{
+                .min_size_content = .{ .w = 100, .h = 100 },
+                .max_size_content = .size(.{ .w = 100, .h = 100 }),
+            });
+            defer scroll.deinit();
+            scrolled = scroll.si.viewport.y;
+            for (0..50) |i| {
+                var row = dvui.box(@src(), .{}, .{ .id_extra = i, .min_size_content = .{ .w = 50, .h = 20 } });
+                defer row.deinit();
+                if (i == 40) {
+                    row_id = row.data().id;
+                    row_visible = row.data().visible();
+                }
+            }
+            return .ok;
+        }
+    };
+
+    try dvui.testing.settle(T.frame);
+    try std.testing.expect(!T.row_visible);
+    try std.testing.expectEqual(@as(f32, 0), T.scrolled);
+
+    try t.window.addEventAccess(.{ .action = .scroll_into_view, .target_id = T.row_id.? });
+    try dvui.testing.settle(T.frame);
+    try std.testing.expect(T.row_visible);
+    try std.testing.expect(T.scrolled > 0);
 }

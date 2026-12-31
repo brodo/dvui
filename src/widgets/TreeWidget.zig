@@ -199,7 +199,6 @@ pub fn branch(self: *TreeWidget, src: std.builtin.SourceLocation, init_opts: Bra
     if (ret.data().accesskit_node()) |ak_node| {
         AccessKit.nodeAddAction(ak_node, AccessKit.Action.focus);
         AccessKit.nodeAddAction(ak_node, AccessKit.Action.click);
-        // Accessibility TODO: Support expand / collapse when available.
     }
     return ret;
 }
@@ -341,6 +340,7 @@ pub const Branch = struct {
         }
 
         self.button.init(@src(), .{ .touch_drag = true }, wrapInner(self.options).override(.{ .expand = self.options.expand }));
+        self.processAccessEvents();
         self.button.processEvents();
         self.button.drawBackground();
         self.button.drawFocus();
@@ -413,6 +413,31 @@ pub const Branch = struct {
         }
     }
 
+    /// Answers the events of the actions an assistive technology asks of the
+    /// branch, which target the branch's own id, as its accessibility node is
+    /// the branch's.  An `Event.Access` `.expand` opens the branch and a
+    /// `.collapse` closes it, as the keys right and left do.  A mouse event,
+    /// as of a click or a focus, is passed to the branch's button.
+    fn processAccessEvents(self: *Branch) void {
+        for (dvui.events()) |*e| {
+            if (e.target_widgetId != self.data().id) continue;
+            switch (e.evt) {
+                // the branch never captures the mouse, so the event is one
+                // that AccessKit aimed at the branch's node
+                .mouse => e.target_widgetId = self.button.data().id,
+                .access => |ae| switch (ae.action) {
+                    .expand, .collapse => {
+                        if (!dvui.eventMatchSimple(e, self.data())) continue;
+                        e.handle(@src(), self.data());
+                        self.expanded = ae.action == .expand;
+                    },
+                    .scroll_into_view => {},
+                },
+                else => {},
+            }
+        }
+    }
+
     pub const ExpanderOptions = struct {
         indent: f32 = 10.0,
     };
@@ -466,7 +491,11 @@ pub const Branch = struct {
         }
 
         self.can_expand = true;
-        if (self.data().accesskit_node()) |ak_node| AccessKit.nodeSetExpanded(ak_node, self.expanded);
+        if (self.data().accesskit_node()) |ak_node| {
+            AccessKit.nodeSetExpanded(ak_node, self.expanded);
+            const action = if (self.expanded) AccessKit.Action.collapse else AccessKit.Action.expand;
+            AccessKit.nodeAddAction(ak_node, action);
+        }
 
         return self.expanded;
     }
@@ -587,4 +616,43 @@ test "a branch is told its level in the tree, and keeps a level its options give
 
     try dvui.testing.settle(T.frame);
     try std.testing.expectEqual([4]?usize{ 0, 0, 1, 7 }, T.levels);
+}
+
+test "an access event opens and closes a branch, and a focus aimed at the branch focuses its button" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    const T = struct {
+        var branch_id: ?dvui.Id = null;
+        var button_id: ?dvui.Id = null;
+        var open = false;
+
+        fn frame() !dvui.App.Result {
+            var outline = TreeWidget.tree(@src(), .{ .enable_reordering = false }, .{});
+            defer outline.deinit();
+            const top = outline.branch(@src(), .{ .animation_duration = 0 }, .{});
+            defer top.deinit();
+            branch_id = top.data().id;
+            button_id = top.button.data().id;
+            dvui.labelNoFmt(@src(), "top", .{}, .{});
+            open = top.expander(@src(), .{}, .{});
+            if (open) dvui.labelNoFmt(@src(), "under", .{}, .{});
+            return .ok;
+        }
+    };
+
+    try dvui.testing.settle(T.frame);
+    try std.testing.expect(!T.open);
+
+    try t.window.addEventAccess(.{ .action = .expand, .target_id = T.branch_id.? });
+    try dvui.testing.settle(T.frame);
+    try std.testing.expect(T.open);
+
+    try t.window.addEventAccess(.{ .action = .collapse, .target_id = T.branch_id.? });
+    try dvui.testing.settle(T.frame);
+    try std.testing.expect(!T.open);
+
+    _ = try t.window.addEventFocus(.{ .pt = .{ .x = 10, .y = 10 }, .target_id = T.branch_id.? });
+    try dvui.testing.settle(T.frame);
+    try std.testing.expectEqual(T.button_id, dvui.focusedWidgetId());
 }

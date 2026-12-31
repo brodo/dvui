@@ -24,6 +24,9 @@ last_registered_id_this_frame: Id = .zero,
 /// registered, and its physical border rect then.  See `dvui.focusedWidgetRect`.
 focused_widget_rect: ?struct { id: Id, rect: dvui.Rect.Physical } = null,
 scroll_to_focused: bool = false,
+/// The widget that an `Event.Access` `.scroll_into_view` of this frame
+/// targets, which scrolls into view as it registers.  See `addEventAccess`.
+scroll_into_view_id: ?Id = null,
 /// The tooltip the pointer began to show this frame and the frame before, by
 /// which a tooltip shown at the focus hides.  See
 /// `FloatingTooltipWidget.InitOptions.focus_id`.
@@ -886,7 +889,7 @@ fn byKeyboard(self: *const Self, event_num: ?u16) bool {
         for (self.events.items) |e| {
             if (e.num == en) return switch (e.evt) {
                 .key, .text => true,
-                .mouse, .window, .app, .drop => false,
+                .mouse, .window, .app, .drop, .access => false,
             };
         }
     }
@@ -902,7 +905,7 @@ pub fn focusEvents(self: *Self, event_num: u16, widgetId: ?Id) void {
                     e.target_widgetId = widgetId;
                 },
                 .mouse => {},
-                .window, .app, .drop => {},
+                .window, .app, .drop, .access => {},
             }
         }
     }
@@ -943,10 +946,41 @@ pub fn captureEvents(self: *Self, event_num: u16, widgetId: ?Id, button: dvui.en
                         e.target_widgetId = widgetId;
                     }
                 },
-                .window, .app, .drop => {},
+                .window, .app, .drop, .access => {},
             }
         }
     }
+}
+
+pub const AddEventAccessOptions = struct {
+    action: Event.Access.Action,
+    /// The widget the action is asked of.
+    target_id: Id,
+};
+
+/// Add an event for an action that an assistive technology, such as a screen
+/// reader, asks of a widget.  AccessKit calls it for the actions expand,
+/// collapse and scroll into view; a test or a backend can call it too.
+///
+/// A `.scroll_into_view` that no widget takes is answered by the target
+/// widget as it registers this frame: it scrolls the scroll areas around it
+/// until it is in view, as the focused widget does.
+///
+/// This can be called outside begin/end.  You should add all the events
+/// for a frame either before begin() or just after begin() and before
+/// calling normal dvui widgets.  end() clears the event list.
+pub fn addEventAccess(self: *Self, opts: AddEventAccessOptions) std.mem.Allocator.Error!void {
+    self.positionMouseEventRemove();
+
+    self.event_num += 1;
+    try self.events.append(self.arena(), Event{
+        .num = self.event_num,
+        .target_widgetId = opts.target_id,
+        .evt = .{ .access = .{ .action = opts.action } },
+    });
+    if (opts.action == .scroll_into_view) self.scroll_into_view_id = opts.target_id;
+
+    try self.positionMouseEventAdd();
 }
 
 /// Add a keyboard event (key up/down/repeat) to the dvui event list.
@@ -2473,6 +2507,7 @@ fn close(self: *Self) void {
 fn initEvents(self: *Self) std.mem.Allocator.Error!void {
     self.events = .empty;
     self.event_num = 0;
+    self.scroll_into_view_id = null;
 
     // We want a position mouse event to do mouse cursors.  It needs to be
     // final so if there was a drag end the cursor will still be set

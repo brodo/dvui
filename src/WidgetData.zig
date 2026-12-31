@@ -140,6 +140,11 @@ pub fn register(self: *WidgetData) void {
         }
     }
 
+    if (cw.scroll_into_view_id == self.id) {
+        cw.scroll_into_view_id = null;
+        self.scrollIntoView();
+    }
+
     if (self.id == dvui.focusedWidgetIdInCurrentSubwindow()) {
         cw.last_focused_id_in_subwindow = self.id;
     }
@@ -193,6 +198,17 @@ pub fn register(self: *WidgetData) void {
 
             dvui.Debug.errorOutline(rs.r);
         }
+    }
+}
+
+/// Scrolls the widget into view if an `Event.Access` `.scroll_into_view`
+/// targets it that no widget took, and takes that event.
+fn scrollIntoView(self: *const WidgetData) void {
+    for (dvui.events()) |*e| {
+        if (e.handled or e.evt != .access or e.target_widgetId != self.id) continue;
+        if (e.evt.access.action != .scroll_into_view) continue;
+        e.handle(@src(), self);
+        dvui.scrollTo(.{ .screen_rect = self.rectScale().r });
     }
 }
 
