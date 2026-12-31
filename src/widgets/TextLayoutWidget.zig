@@ -283,6 +283,15 @@ textrun_last: ?TextRunSelectionInfo = null,
 // Did the last textAdd end with a newline?
 newline: bool = false,
 
+// bytes of the box added last, until text follows it, for moving the cursor
+// left over the box as one character
+box_before: ?Region = null,
+// true after a block box, so the next text or box starts on a new line
+break_after_block: bool = false,
+// rects of the boxes, whose mouse events are left to the widgets drawn there
+box_rects: []Rect = &.{}, // from last frame
+box_rects_new: std.ArrayList(Rect) = .empty, // creating this frame
+
 /// It's expected to call this when `self` is `undefined`
 pub fn init(self: *TextLayoutWidget, src: std.builtin.SourceLocation, init_opts: InitOptions, opts: Options) void {
     const options = defaults.override(opts);
@@ -310,6 +319,7 @@ pub fn init(self: *TextLayoutWidget, src: std.builtin.SourceLocation, init_opts:
 
     if (dvui.dataGetSlice(null, self.wd.id, "__byte_pos", []BytePos)) |bh| self.byte_heights = bh;
     if (dvui.dataGetSlice(null, self.wd.id, "__line_ascents", []LineAscent)) |la| self.line_ascents = la;
+    if (dvui.dataGetSlice(null, self.wd.id, "__box_rects", []Rect)) |br| self.box_rects = br;
 
     if (dvui.dataGet(null, self.wd.id, "_scroll_to_cursor", bool) orelse false) {
         dvui.dataRemove(null, self.wd.id, "_scroll_to_cursor");
@@ -610,7 +620,9 @@ pub fn addTextTooltip(self: *TextLayoutWidget, src: std.builtin.SourceLocation, 
 
 // Helper to addTextEx
 // - returns byte position if p is before or within r
-fn findPoint(self: *TextLayoutWidget, p: Point, r: Rect, bytes_seen: usize, txt: []const u8, options: Options) ?struct { byte: usize, affinity: Selection.Affinity = .after } {
+// - if box is true, r is a box of addBox, and a point within it finds the
+//   nearer of its ends
+fn findPoint(self: *TextLayoutWidget, p: Point, r: Rect, bytes_seen: usize, txt: []const u8, options: Options, box: bool) ?struct { byte: usize, affinity: Selection.Affinity = .after } {
     if (p.y < r.y or (p.y < (r.y + r.h) and p.x < r.x)) {
         // found it - p is before this rect
         return .{ .byte = bytes_seen };
@@ -620,7 +632,11 @@ fn findPoint(self: *TextLayoutWidget, p: Point, r: Rect, bytes_seen: usize, txt:
         // found it - p is in this rect
         const how_far = p.x - r.x;
         var pt_end: usize = undefined;
-        _ = options.fontGet().textSizeEx(txt, .{ .kerning = self.kerning, .max_width = how_far, .end_idx = &pt_end, .end_metric = .nearest });
+        if (box) {
+            pt_end = if (how_far < r.w / 2) 0 else txt.len;
+        } else {
+            _ = options.fontGet().textSizeEx(txt, .{ .kerning = self.kerning, .max_width = how_far, .end_idx = &pt_end, .end_metric = .nearest });
+        }
         return .{ .byte = bytes_seen + pt_end, .affinity = if (pt_end == txt.len) .before else .after };
     }
 
@@ -640,13 +656,14 @@ fn findPoint(self: *TextLayoutWidget, p: Point, r: Rect, bytes_seen: usize, txt:
 // Called for each piece of text before searching for the cursor.
 // Place for selection movement to track points and move the cursor if needed,
 // also to track any state they need before the cursor (like word select).
-fn selMovePre(self: *TextLayoutWidget, txt: []const u8, end: usize, text_rect: Rect, options: Options) void {
+// If box is true, txt stands for a box of addBox, as findPoint says.
+fn selMovePre(self: *TextLayoutWidget, txt: []const u8, end: usize, text_rect: Rect, options: Options, box: bool) void {
     const text_line = txt[0..end];
     switch (self.sel_move) {
         .none => {},
         .mouse => |*m| {
             if (m.down_pt) |p| {
-                if (self.findPoint(p, text_rect, self.bytes_seen, text_line, options)) |ba| {
+                if (self.findPoint(p, text_rect, self.bytes_seen, text_line, options, box)) |ba| {
                     m.byte = ba.byte;
                     self.selection.moveCursor(ba.byte, false);
                     self.selection.affinity = ba.affinity;
@@ -656,7 +673,7 @@ fn selMovePre(self: *TextLayoutWidget, txt: []const u8, end: usize, text_rect: R
                     self.selection.moveCursor(self.bytes_seen + end, false);
                 }
             } else if (m.drag_pt) |p| {
-                if (self.findPoint(p, text_rect, self.bytes_seen, text_line, options)) |ba| {
+                if (self.findPoint(p, text_rect, self.bytes_seen, text_line, options, box)) |ba| {
                     self.selection.cursor = ba.byte;
                     self.selection.start = @min(m.byte.?, ba.byte);
                     self.selection.end = @max(m.byte.?, ba.byte);
@@ -673,7 +690,7 @@ fn selMovePre(self: *TextLayoutWidget, txt: []const u8, end: usize, text_rect: R
         },
         .expand_pt => |*ep| {
             if (ep.pt) |p| {
-                if (self.findPoint(p, text_rect, self.bytes_seen, text_line, options)) |ba| {
+                if (self.findPoint(p, text_rect, self.bytes_seen, text_line, options, box)) |ba| {
                     self.selection.moveCursor(ba.byte, false);
                     self.selection.affinity = ba.affinity;
                     ep.pt = null;
@@ -693,7 +710,7 @@ fn selMovePre(self: *TextLayoutWidget, txt: []const u8, end: usize, text_rect: R
             if (cud.updown) |ud| {
                 var found = false;
                 if (ud.line == self.line) {
-                    if (self.findPoint(.{ .x = ud.pt.x, .y = text_rect.y }, text_rect, self.bytes_seen, text_line, options)) |ba| {
+                    if (self.findPoint(.{ .x = ud.pt.x, .y = text_rect.y }, text_rect, self.bytes_seen, text_line, options, box)) |ba| {
                         found = true;
                         self.selection.moveCursor(ba.byte, cud.select);
                         self.selection.affinity = ba.affinity;
@@ -1018,7 +1035,16 @@ fn cursorSeen(self: *TextLayoutWidget) void {
             }
         },
         .char_left_right => |*clr| {
-            if (clr.count < 0) {
+            const sel = self.selection;
+            const at_line_start = sel.cursor == self.first_byte_in_line and sel.affinity == .after and !clr.select;
+            if (clr.count < 0 and !at_line_start and self.box_before != null and self.box_before.?.end == sel.cursor) {
+                // a box just before the cursor is one character, and moving
+                // over it stops this frame's moves
+                self.selection.moveCursor(self.box_before.?.start, clr.select);
+                clr.count = 0;
+                self.scroll_to_cursor_next_frame = true;
+                dvui.refresh(null, @src(), self.data().id);
+            } else if (clr.count < 0) {
                 const oldcur = self.selection.cursor;
                 var cur = self.selection.cursor;
                 while (clr.count < 0 and cur > 0 and (oldcur - cur + 1) <= clr.buf.len) {
@@ -1587,95 +1613,20 @@ fn addTextExInner(self: *TextLayoutWidget, text_in: []const u8, action: AddTextE
         line_height = @round(line_height * rs.s) / rs.s;
     }
 
-    var container_width = self.data().contentRect().w;
-    if (dvui.firstFrame(self.data().id) or container_width == 0) {
-        // If first frame or we are not being shown at all, assume we'll get a
-        // large width.  This only matters when break_lines is true.
-        //
-        // It prevents the following sequence:
-        // * first frame we get a narrow or zero width
-        //   * break lines tons and report a large height (but correct width)
-        //
-        // * second frame we get a correct width but large height
-        //   * render text, it doesn't take up all the height so large empty space below
-        //   * report correct width and height
-        //
-        // * third frame correct
-        //
-        // This sequence visually is show too tall (empty) height and correct
-        // smaller, which reads as a glitch.
-        //
-        // The tradeoff is the opposite (where we end up narrow):
-        // * first frame we assume we'll get a large width
-        //   * break few lines and report small height (but correct width)
-        //
-        // * second frame we get a correct narrow width
-        //   * we only have vertical space for some of the text
-        //   * report correct width and height
-        //
-        // * third frame correct
-        //
-        // This sequence visually is show too short (full) height and correct
-        // larger, which reads as content loading.
-
-        container_width = 1000;
-    }
+    const container_width = self.containerWidth();
 
     text_loop: while (txt.len > 0) {
-        if (self.byte_height_ready) |bhr| {
-            //std.debug.print("byte_height_new append {d} {d} {d} {d}\n", .{ bhr.byte, bhr.height, bhr.line, bhr.width });
-            self.byte_heights_new.append(cw.arena(), bhr) catch {};
-            self.byte_height_ready = null;
-            self.byte_height_width = 0.0;
-        }
+        if (self.break_after_block) self.nextLine();
 
-        if (!self.break_lines) {
-            var last_bp_x: f32 = 0;
-            if (self.byte_heights_new.items.len > 0) {
-                const bp = self.byte_heights_new.items[self.byte_heights_new.items.len - 1];
-                if (bp.dist < 0 and self.line == bp.line) last_bp_x = -bp.dist;
-            }
-
-            if (self.insert_pt.x > last_bp_x + self.visual_width) {
-                self.byte_heights_new.append(cw.arena(), .{ .byte = self.bytes_seen, .dist = -self.insert_pt.x, .line = self.line, .width = self.insert_pt.y }) catch {};
-            }
-        }
+        self.recordBytePos();
 
         self.current_line_height = @max(self.current_line_height, line_height);
 
-        var linestart: f32 = 0;
-
-        // Often we measure text for a size, then try to render text into that
-        // size.  Sometimes due to floating point this width will be very
-        // slightly less than the width of the text that textSizeEx below sees,
-        // causing a line break.  So give ourselves a tiny bit of extra room.
-        var linewidth = container_width + 0.001;
-        var width = linewidth - self.insert_pt.x;
-        var width_after: f32 = 0;
-        for (self.corners, 0..) |corner, i| {
-            if (corner) |cor| {
-                if (@max(cor.y, self.insert_pt.y) < @min(cor.y + cor.h, self.insert_pt.y + msize.h)) {
-                    linewidth -= cor.w;
-                    if (linestart == cor.x) {
-                        // used below - if we moved over for a widget, we
-                        // can drop to the next line expecting more room
-                        // later
-                        linestart = (cor.x + cor.w);
-                    }
-
-                    if (self.insert_pt.x <= (cor.x + cor.w)) {
-                        width -= cor.w;
-                        if (self.insert_pt.x >= cor.x) {
-                            // widget on left side, skip over it
-                            self.insert_pt.x = (cor.x + cor.w);
-                        } else {
-                            // widget on right side, need to add width to min_size below
-                            width_after = self.corners_min_size[i].?.w;
-                        }
-                    }
-                }
-            }
-        }
+        const room = self.lineRoom(container_width, msize.h);
+        const linestart = room.linestart;
+        const linewidth = room.linewidth;
+        const width = room.width;
+        const width_after = room.width_after;
 
         var end: usize = undefined;
 
@@ -1724,45 +1675,14 @@ fn addTextExInner(self: *TextLayoutWidget, text_in: []const u8, action: AddTextE
             // - we aren't starting at the left edge
             // both mean dropping to next line will give us more space
             if (s.w > width and (linewidth < container_width or self.insert_pt.x > linestart)) {
-                self.checkAscent();
-                self.insert_pt.y += self.current_line_height;
-                self.insert_pt.x = 0;
-                self.current_line_height = 0;
-                self.current_line_ascent = 0;
-                self.current_line_ascent_recorded = 0;
-
-                self.lineBreak();
-                self.line += 1;
-
-                self.first_byte_in_line = self.bytes_seen;
-
+                self.nextLine();
                 continue :text_loop;
             }
         }
 
         // now we know the line of text we are about to render
 
-        if (self.current_line_ascent == 0.0) {
-            // this is the first text
-            self.current_line_ascent = ascent;
-
-            while (self.line_ascents.len > self.line_ascents_idx + 1 and self.line_ascents[self.line_ascents_idx].line < self.line) {
-                self.line_ascents_idx += 1;
-            }
-            if (self.line_ascents_idx < self.line_ascents.len and self.line_ascents[self.line_ascents_idx].line == self.line) {
-                self.current_line_ascent_recorded = self.line_ascents[self.line_ascents_idx].ascent;
-            }
-        } else if (ascent > self.current_line_ascent) {
-            // we only care if the ascent got bigger, meaning we already laid
-            // out some text badly, so need this info for next frame
-            if (self.line_ascents_new.items.len > 0 and self.line_ascents_new.items[self.line_ascents_new.items.len - 1].line == self.line) {
-                self.line_ascents_new.items[self.line_ascents_new.items.len - 1].ascent = ascent;
-            } else {
-                self.line_ascents_new.append(cw.arena(), .{ .line = self.line, .ascent = ascent }) catch {};
-            }
-
-            self.current_line_ascent = ascent;
-        }
+        self.lineAscent(ascent);
 
         // vrect is the visible height of this text, even if other text on the line is larger, see trect below
         const max_ascent = @max(self.current_line_ascent, self.current_line_ascent_recorded);
@@ -1815,7 +1735,7 @@ fn addTextExInner(self: *TextLayoutWidget, text_in: []const u8, action: AddTextE
         // ceil line height to ensure no gap between lines
         // trect is the full height, even if this text is smaller, see vrect above
         const trect = Rect{ .x = self.insert_pt.x, .y = self.insert_pt.y, .w = s.w, .h = @ceil(self.current_line_height) };
-        self.selMovePre(txt, end, trect, options);
+        self.selMovePre(txt, end, trect, options, false);
 
         if (self.sel_pts[0] != null or self.sel_pts[1] != null) {
             var sel_bytes = [2]?usize{ null, null };
@@ -1968,38 +1888,8 @@ fn addTextExInner(self: *TextLayoutWidget, text_in: []const u8, action: AddTextE
         self.data().min_size.w = @max(self.data().min_size.w, size.w + width_after);
         self.data().min_size.h = @max(self.data().min_size.h, size.h);
 
-        if (self.copy_sel) |sel| {
-            // we are copying to clipboard
-            if (sel.start < self.bytes_seen + end) {
-                // need to copy some
-                const cstart = if (sel.start < self.bytes_seen) 0 else (sel.start - self.bytes_seen);
-                const cend = if (sel.end < self.bytes_seen + end) (sel.end - self.bytes_seen) else end;
-
-                // initialize or realloc
-                if (self.copy_slice) |slice| {
-                    const old_len = slice.len;
-                    self.copy_slice = cw.arena().realloc(slice, slice.len + (cend - cstart)) catch slice;
-                    if (self.copy_slice.?.len == old_len) {
-                        dvui.log.debug("copy_slice realloc failed, copying will be incomplete", .{});
-                    } else {
-                        @memcpy(self.copy_slice.?[old_len..], txt[cstart..cend]);
-                    }
-                } else {
-                    self.copy_slice = cw.arena().dupe(u8, txt[cstart..cend]) catch |err| blk: {
-                        dvui.logError(@src(), err, "Could not allocate copy slice for text: {s}", .{txt[cstart..cend]});
-                        break :blk null;
-                    };
-                }
-
-                // push to clipboard if done
-                if (sel.end <= self.bytes_seen + end) {
-                    dvui.clipboardTextSet(self.copy_slice.?);
-                    self.copy_sel = null;
-                    cw.arena().free(self.copy_slice.?);
-                    self.copy_slice = null;
-                }
-            }
-        }
+        self.copyPart(txt[0..end]);
+        self.box_before = null;
 
         // discard bytes we've dealt with
         txt = txt[end..];
@@ -2076,6 +1966,418 @@ fn addTextExInner(self: *TextLayoutWidget, text_in: []const u8, action: AddTextE
     }
 
     return ret;
+}
+
+// Returns the width of the content rect that lines are broken at.
+fn containerWidth(self: *TextLayoutWidget) f32 {
+    const container_width = self.data().contentRect().w;
+    if (dvui.firstFrame(self.data().id) or container_width == 0) {
+        // If first frame or we are not being shown at all, assume we'll get a
+        // large width.  This only matters when break_lines is true.
+        //
+        // It prevents the following sequence:
+        // * first frame we get a narrow or zero width
+        //   * break lines tons and report a large height (but correct width)
+        //
+        // * second frame we get a correct width but large height
+        //   * render text, it doesn't take up all the height so large empty space below
+        //   * report correct width and height
+        //
+        // * third frame correct
+        //
+        // This sequence visually is show too tall (empty) height and correct
+        // smaller, which reads as a glitch.
+        //
+        // The tradeoff is the opposite (where we end up narrow):
+        // * first frame we assume we'll get a large width
+        //   * break few lines and report small height (but correct width)
+        //
+        // * second frame we get a correct narrow width
+        //   * we only have vertical space for some of the text
+        //   * report correct width and height
+        //
+        // * third frame correct
+        //
+        // This sequence visually is show too short (full) height and correct
+        // larger, which reads as content loading.
+
+        return 1000;
+    }
+
+    return container_width;
+}
+
+// Records the BytePos that is ready, and when break_lines is false, one at
+// bytes_seen if the line went far enough since the last.
+fn recordBytePos(self: *TextLayoutWidget) void {
+    const cw = dvui.currentWindow();
+    if (self.byte_height_ready) |bhr| {
+        //std.debug.print("byte_height_new append {d} {d} {d} {d}\n", .{ bhr.byte, bhr.height, bhr.line, bhr.width });
+        self.byte_heights_new.append(cw.arena(), bhr) catch {};
+        self.byte_height_ready = null;
+        self.byte_height_width = 0.0;
+    }
+
+    if (!self.break_lines) {
+        var last_bp_x: f32 = 0;
+        if (self.byte_heights_new.items.len > 0) {
+            const bp = self.byte_heights_new.items[self.byte_heights_new.items.len - 1];
+            if (bp.dist < 0 and self.line == bp.line) last_bp_x = -bp.dist;
+        }
+
+        if (self.insert_pt.x > last_bp_x + self.visual_width) {
+            self.byte_heights_new.append(cw.arena(), .{
+                .byte = self.bytes_seen,
+                .dist = -self.insert_pt.x,
+                .line = self.line,
+                .width = self.insert_pt.y,
+            }) catch {};
+        }
+    }
+}
+
+const LineRoom = struct {
+    // where a line starts, right of a corner widget on the left
+    linestart: f32,
+    // width of the line, without the corner widgets beside it
+    linewidth: f32,
+    // width left on the line from insert_pt
+    width: f32,
+    // width of a corner widget on the right, which min_size adds
+    width_after: f32,
+};
+
+// Returns the room on the current line beside the corner widgets, for content
+// of height h, and moves insert_pt past a corner widget on the left.
+fn lineRoom(self: *TextLayoutWidget, container_width: f32, h: f32) LineRoom {
+    var linestart: f32 = 0;
+
+    // Often we measure text for a size, then try to render text into that
+    // size.  Sometimes due to floating point this width will be very
+    // slightly less than the width of the text that textSizeEx below sees,
+    // causing a line break.  So give ourselves a tiny bit of extra room.
+    var linewidth = container_width + 0.001;
+    var width = linewidth - self.insert_pt.x;
+    var width_after: f32 = 0;
+    for (self.corners, 0..) |corner, i| {
+        if (corner) |cor| {
+            if (@max(cor.y, self.insert_pt.y) < @min(cor.y + cor.h, self.insert_pt.y + h)) {
+                linewidth -= cor.w;
+                if (linestart == cor.x) {
+                    // used below - if we moved over for a widget, we
+                    // can drop to the next line expecting more room
+                    // later
+                    linestart = (cor.x + cor.w);
+                }
+
+                if (self.insert_pt.x <= (cor.x + cor.w)) {
+                    width -= cor.w;
+                    if (self.insert_pt.x >= cor.x) {
+                        // widget on left side, skip over it
+                        self.insert_pt.x = (cor.x + cor.w);
+                    } else {
+                        // widget on right side, need to add width to min_size below
+                        width_after = self.corners_min_size[i].?.w;
+                    }
+                }
+            }
+        }
+    }
+
+    return .{ .linestart = linestart, .linewidth = linewidth, .width = width, .width_after = width_after };
+}
+
+// Moves insert_pt to the start of the next line, where the line breaks
+// without a newline.
+fn nextLine(self: *TextLayoutWidget) void {
+    self.break_after_block = false;
+    self.checkAscent();
+    self.insert_pt.y += self.current_line_height;
+    self.insert_pt.x = 0;
+    self.current_line_height = 0;
+    self.current_line_ascent = 0;
+    self.current_line_ascent_recorded = 0;
+
+    self.lineBreak();
+    self.line += 1;
+
+    self.first_byte_in_line = self.bytes_seen;
+}
+
+// Takes the ascent of the text or box laid out next on the current line.
+fn lineAscent(self: *TextLayoutWidget, ascent: f32) void {
+    if (self.current_line_ascent == 0.0) {
+        // this is the first text
+        self.current_line_ascent = ascent;
+
+        while (self.line_ascents.len > self.line_ascents_idx + 1 and
+            self.line_ascents[self.line_ascents_idx].line < self.line)
+        {
+            self.line_ascents_idx += 1;
+        }
+        const idx = self.line_ascents_idx;
+        if (idx < self.line_ascents.len and self.line_ascents[idx].line == self.line) {
+            self.current_line_ascent_recorded = self.line_ascents[idx].ascent;
+        }
+    } else if (ascent > self.current_line_ascent) {
+        // we only care if the ascent got bigger, meaning we already laid
+        // out some text badly, so need this info for next frame
+        const items = self.line_ascents_new.items;
+        if (items.len > 0 and items[items.len - 1].line == self.line) {
+            items[items.len - 1].ascent = ascent;
+        } else {
+            const arena = dvui.currentWindow().arena();
+            self.line_ascents_new.append(arena, .{ .line = self.line, .ascent = ascent }) catch {};
+        }
+
+        self.current_line_ascent = ascent;
+    }
+}
+
+// Copies what the selection being copied holds of part, the text that starts
+// at bytes_seen, and gives the clipboard what was copied once the selection
+// ends in part.
+fn copyPart(self: *TextLayoutWidget, part: []const u8) void {
+    const cw = dvui.currentWindow();
+    const end = part.len;
+    if (self.copy_sel) |sel| {
+        // we are copying to clipboard
+        if (sel.start < self.bytes_seen + end) {
+            // need to copy some
+            const cstart = if (sel.start < self.bytes_seen) 0 else (sel.start - self.bytes_seen);
+            const cend = if (sel.end < self.bytes_seen + end) (sel.end - self.bytes_seen) else end;
+
+            // initialize or realloc
+            if (self.copy_slice) |slice| {
+                const old_len = slice.len;
+                self.copy_slice = cw.arena().realloc(slice, slice.len + (cend - cstart)) catch slice;
+                if (self.copy_slice.?.len == old_len) {
+                    dvui.log.debug("copy_slice realloc failed, copying will be incomplete", .{});
+                } else {
+                    @memcpy(self.copy_slice.?[old_len..], part[cstart..cend]);
+                }
+            } else {
+                self.copy_slice = cw.arena().dupe(u8, part[cstart..cend]) catch |err| blk: {
+                    dvui.logError(@src(), err, "Could not allocate copy slice for text: {s}", .{part[cstart..cend]});
+                    break :blk null;
+                };
+            }
+
+            // push to clipboard if done
+            if (sel.end <= self.bytes_seen + end) {
+                dvui.clipboardTextSet(self.copy_slice.?);
+                self.copy_sel = null;
+                cw.arena().free(self.copy_slice.?);
+                self.copy_slice = null;
+            }
+        }
+    }
+}
+
+pub const AddBoxOptions = struct {
+    /// The text the box stands for.  Its bytes are the box's place in the
+    /// text, so the selection counts them and never ends within them, and a
+    /// copy of a selection that holds the box copies them.  Must not be empty.
+    text: []const u8,
+
+    /// The size of the box.  A box within a line is centered on a line of the
+    /// layout's font.
+    size: Size,
+
+    /// If true, the box is a block: it starts a line of its own, is as wide
+    /// as the line or `size.w` if that is wider, and the text after it starts
+    /// on the next line.  If false, the box flows with the words and goes to
+    /// the next line when the rest of the line is too narrow for it.
+    block: bool = false,
+};
+
+/// Where `addBox` laid out a box.
+pub const Box = struct {
+    /// The box's rect, which is passed as the `rect` option of the widget
+    /// that draws the box, created while this layout is the parent.
+    rect: Rect,
+
+    /// True if the selection holds the box.
+    selected: bool,
+};
+
+/// Adds a box to the text as one character, and returns where it was laid
+/// out, for the caller to draw a widget there.  The widget takes the mouse and
+/// the focus as any widget does: the layout leaves the mouse over the box, as
+/// it was laid out the frame before, to it, except while the layout holds the
+/// mouse for a selection, which then goes on over the box.
+///
+/// The selection and the cursor move over the box as over one character, and
+/// the box is filled with the selection's color when the selection holds it.
+///
+/// Returns null if the box was not laid out this frame, as happens with
+/// `cache_layout` to a box outside the text that is shown.
+pub fn addBox(self: *TextLayoutWidget, init_opts: AddBoxOptions) ?Box {
+    std.debug.assert(init_opts.text.len > 0);
+    const cw = dvui.currentWindow();
+    const len = init_opts.text.len;
+    const size = init_opts.size;
+
+    if (self.cacheLayoutNext().start > self.bytes_seen) {
+        // a region never starts within a box, because a BytePos is only
+        // recorded before text
+        self.bytes_seen += len;
+        return null;
+    }
+
+    // clip to content rect, as for text
+    _ = dvui.clip(self.data().contentRectScale().r);
+    self.newline = false;
+
+    if (self.break_after_block) self.nextLine();
+
+    self.recordBytePos();
+
+    const container_width = self.containerWidth();
+    var room = self.lineRoom(container_width, size.h);
+    if (init_opts.block) {
+        if (self.insert_pt.x > room.linestart) {
+            self.nextLine();
+            room = self.lineRoom(container_width, size.h);
+        }
+    } else if (self.break_lines) {
+        // drop to the next line when the box doesn't fit here and it gives
+        // more room, as text does
+        while (size.w > room.width and
+            (self.insert_pt.x > room.linestart or (room.linewidth < container_width and size.h > 0)))
+        {
+            // a line left empty, beside corner widgets, takes the box's height
+            if (self.current_line_height == 0) self.current_line_height = size.h;
+            self.nextLine();
+            room = self.lineRoom(container_width, size.h);
+        }
+    }
+
+    const w = if (init_opts.block) @max(size.w, room.width - 0.001) else size.w;
+    self.current_line_height = @max(self.current_line_height, size.h);
+
+    // a box within a line is centered on the font's line, and a block has the
+    // line to itself
+    const font = self.data().options.fontGet();
+    var font_ascent: f32 = undefined;
+    const font_size = font.textSizeEx("M", .{ .ascent_out = &font_ascent });
+    const ascent = if (init_opts.block) size.h else font_ascent + (size.h - font_size.h) / 2;
+    self.lineAscent(ascent);
+
+    const max_ascent = @max(self.current_line_ascent, self.current_line_ascent_recorded);
+    const rect: Rect = .{ .x = self.insert_pt.x, .y = self.insert_pt.y + (max_ascent - ascent), .w = w, .h = size.h };
+    const line_rect: Rect = .{ .x = rect.x, .y = self.insert_pt.y, .w = w, .h = @ceil(self.current_line_height) };
+
+    const start = self.bytes_seen;
+    const end = start + len;
+    const sel = self.selection;
+
+    // a selection or a cursor within the box moves to its ends
+    if (sel.cursor > start and sel.cursor < end) {
+        if (sel.empty()) {
+            sel.moveCursor(end, false);
+        } else {
+            sel.cursor = if (sel.cursor == sel.start) start else end;
+        }
+    }
+    if (sel.start > start and sel.start < end) sel.start = start;
+    if (sel.end > start and sel.end < end) sel.end = end;
+
+    // the selection moves over the box as over a word of letters, which a
+    // text of its length stands for
+    const letters: ?[]u8 = cw.lifo().alloc(u8, len) catch null;
+    defer if (letters) |l| cw.lifo().free(l);
+    if (letters) |l| @memset(l, 'x');
+    const word = letters orelse init_opts.text;
+
+    self.selMovePre(word, len, line_rect, self.data().options, true);
+
+    // the points of touch selection find the ends of the box, as in text
+    if (self.sel_pts[0] != null or self.sel_pts[1] != null) {
+        var sel_bytes = [2]?usize{ null, null };
+        for (self.sel_pts, 0..) |maybe_pt, i| {
+            if (maybe_pt) |p| {
+                if (self.findPoint(p, line_rect, start, word, self.data().options, true)) |found| {
+                    sel_bytes[i] = found.byte;
+                    self.sel_pts[i] = null;
+                } else {
+                    // point is after the box, but we might not get anymore
+                    sel_bytes[i] = end;
+                }
+            }
+        }
+
+        if (sel_bytes[0] != null and sel_bytes[1] != null) {
+            sel.cursor = @min(sel_bytes[0].?, sel_bytes[1].?);
+            sel.start = @min(sel_bytes[0].?, sel_bytes[1].?);
+            sel.end = @max(sel_bytes[0].?, sel_bytes[1].?);
+            dvui.refresh(null, @src(), self.data().id);
+        } else {
+            sel.end = sel_bytes[0] orelse sel_bytes[1].?;
+        }
+    }
+
+    // record screen position of selection for touch editing
+    if (sel.start == start) self.sel_start_r_new = .{ .x = rect.x, .y = line_rect.y, .w = 1, .h = line_rect.h };
+    if (sel.start == end) self.sel_start_r_new = .{ .x = rect.x + w, .y = line_rect.y, .w = 1, .h = line_rect.h };
+    if (sel.end == start) self.sel_end_r_new = .{ .x = rect.x, .y = line_rect.y, .w = 1, .h = line_rect.h };
+    if (sel.end == end) self.sel_end_r_new = .{ .x = rect.x + w, .y = line_rect.y, .w = 1, .h = line_rect.h };
+
+    if (!self.cursor_seen and sel.cursor == start) {
+        self.cursor_rect = .{ .x = rect.x, .y = rect.y, .w = 1, .h = rect.h };
+        self.cursorSeen();
+        if (self.sel_move == .char_left_right and self.sel_move.char_left_right.count > 0) {
+            // moving right over the box is one character
+            const clr = &self.sel_move.char_left_right;
+            sel.moveCursor(end, clr.select);
+            clr.count -= 1;
+            self.scroll_to_cursor_next_frame = true;
+            dvui.refresh(null, @src(), self.data().id);
+        }
+        self.selMoveText(word, start);
+    } else if (!self.cursor_seen and sel.cursor == end and sel.affinity == .before) {
+        self.selMoveText(word, start);
+        self.cursor_rect = .{ .x = rect.x + w, .y = rect.y, .w = 1, .h = rect.h };
+        self.box_before = .{ .start = start, .end = end };
+        self.cursorSeen();
+    } else {
+        self.selMoveText(word, start);
+    }
+
+    const selected = !sel.empty() and sel.start <= start and sel.end >= end;
+    if (selected) {
+        const focused = self.focus_at_start and cw.hasSystemFocus();
+        const sel_col = dvui.themeGet().selectionColors(focused);
+        self.screenRectScale(line_rect).r.fill(.{}, .{ .color = .{ .color = sel_col.fill } });
+    }
+
+    // update insert_pt and min_size even if the box is not drawn
+    self.insert_pt.x += w;
+    self.current_line_width += size.w;
+    const min = self.data().options.padSize(.{ .w = self.current_line_width, .h = rect.y + rect.h });
+    self.byte_height_width = @max(self.byte_height_width, min.w + room.width_after);
+    self.data().min_size.w = @max(self.data().min_size.w, min.w + room.width_after);
+    self.data().min_size.h = @max(self.data().min_size.h, min.h);
+
+    if (self.copy_sel) |*copying| {
+        // a copy holds the whole box, as the selection does
+        if (copying.start > start and copying.start < end) copying.start = start;
+        if (copying.end > start and copying.end < end) copying.end = end;
+    }
+    self.copyPart(init_opts.text);
+
+    self.box_rects_new.append(cw.arena(), rect) catch {};
+
+    self.bytes_seen = end;
+    self.box_before = .{ .start = start, .end = end };
+    if (init_opts.block) self.break_after_block = true;
+
+    if (!self.cursor_seen) {
+        // until we see the cursor, record the last position it could be in
+        self.cursor_rect = .{ .x = self.insert_pt.x, .y = rect.y, .w = 1, .h = rect.h };
+    }
+
+    return .{ .rect = rect, .selected = selected };
 }
 
 pub fn addTextDone(self: *TextLayoutWidget, opts: Options) void {
@@ -2451,6 +2753,15 @@ pub fn matchEvent(self: *TextLayoutWidget, e: *Event) bool {
         dvui.refresh(null, @src(), self.data().id);
     }
 
+    // The layout takes its events before the widgets drawn on its boxes are
+    // made, so it leaves a mouse event over a box to them, unless it holds the
+    // mouse for a selection.
+    if (e.evt == .mouse and !dvui.captured(self.data().id)) {
+        for (self.box_rects) |r| {
+            if (self.screenRectScale(r).r.contains(e.evt.mouse.p)) return false;
+        }
+    }
+
     return dvui.eventMatchSimple(e, self.data());
 }
 
@@ -2724,6 +3035,11 @@ pub fn deinit(self: *TextLayoutWidget) void {
     dvui.dataSet(null, self.data().id, "_selection", self.selection.*);
     dvui.dataSetSlice(null, self.data().id, "__byte_pos", self.byte_heights_new.items);
     dvui.dataSetSlice(null, self.data().id, "__line_ascents", self.line_ascents_new.items);
+    if (self.box_rects_new.items.len > 0) {
+        dvui.dataSetSlice(null, self.data().id, "__box_rects", self.box_rects_new.items);
+    } else if (self.box_rects.len > 0) {
+        dvui.dataRemove(null, self.data().id, "__box_rects");
+    }
 
     if (self.scroll_to_cursor_next_frame) {
         dvui.dataSet(null, self.data().id, "_scroll_to_cursor", true);
@@ -2905,4 +3221,183 @@ test "State left at deinit comes back next frame" {
     try std.testing.expectEqual(false, fns.seen.te_first);
     try std.testing.expectEqual(false, fns.seen.te_show_context_menu);
     try std.testing.expectEqual(true, fns.seen.te_focus_on_touchdown);
+}
+
+test "a box within a line flows with the words, is selected and copied whole, and takes a click" {
+    var t = try dvui.testing.init(.{ .window_size = .{ .w = 300, .h = 200 } });
+    defer t.deinit();
+    var clipboard = dvui.Clipboard.init(std.testing.allocator);
+    defer clipboard.deinit();
+    t.window.clipboard = &clipboard;
+
+    const fns = struct {
+        // the box is as wide as the room left after the text before it, and
+        // one pixel more, so it goes to the next line
+        var overflow = false;
+        var focus = false;
+        var set_selection: ?Selection = null;
+        var copying = false;
+        var box: ?Box = null;
+        var selection: Selection = .{};
+        var line_height: f32 = 0;
+        var clicked = false;
+
+        fn frame() !dvui.App.Result {
+            var tl = dvui.textLayout(@src(), .{}, .{ .expand = .horizontal });
+            if (focus) dvui.focusWidget(tl.data().id, null, null);
+            if (set_selection) |s| tl.selection.* = s;
+            set_selection = null;
+            if (copying) tl.copy();
+            copying = false;
+
+            const font = tl.data().options.fontGet();
+            line_height = font.lineHeight();
+            tl.addText("ab ", .{});
+            const w = if (overflow) tl.data().contentRect().w - font.textSize("ab ").w + 1 else 40;
+            box = tl.addBox(.{ .text = "#12", .size = .{ .w = w, .h = 10 } });
+            if (box) |b| {
+                if (dvui.button(@src(), "", .{}, .{ .rect = b.rect, .tag = "chip" })) clicked = true;
+            }
+            tl.addText(" cd", .{});
+            selection = tl.selection.*;
+            tl.deinit();
+            return .ok;
+        }
+    };
+
+    try dvui.testing.settle(fns.frame);
+    const within = fns.box.?.rect;
+    try std.testing.expect(within.x > 0);
+    try std.testing.expect(within.y < fns.line_height);
+    try std.testing.expectEqual(40, within.w);
+    // centered on the line of the font
+    try std.testing.expect(within.y > 0);
+
+    // a box that doesn't fit after the words goes to the next line
+    fns.overflow = true;
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqual(0, fns.box.?.rect.x);
+    try std.testing.expect(fns.box.?.rect.y >= fns.line_height);
+    fns.overflow = false;
+    try dvui.testing.settle(fns.frame);
+
+    // a selection that ends within the box holds all of it
+    fns.set_selection = .{ .start = 1, .end = 4, .cursor = 4 };
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqual(1, fns.selection.start);
+    try std.testing.expectEqual(6, fns.selection.end);
+    try std.testing.expectEqual(6, fns.selection.cursor);
+    try std.testing.expect(fns.box.?.selected);
+
+    fns.set_selection = .{ .start = 5, .end = 8, .cursor = 5 };
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqual(3, fns.selection.start);
+    try std.testing.expectEqual(8, fns.selection.end);
+    try std.testing.expectEqual(3, fns.selection.cursor);
+
+    // a cursor within it moves after it
+    fns.set_selection = .{ .start = 4, .end = 4, .cursor = 4 };
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqual(Selection{ .start = 6, .end = 6, .cursor = 6 }, fns.selection);
+    try std.testing.expect(!fns.box.?.selected);
+
+    // a copy copies the text the box stands for
+    fns.set_selection = .{ .start = 0, .end = 9, .cursor = 9 };
+    fns.copying = true;
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqualStrings("ab #12 cd", clipboard.text.items);
+
+    fns.set_selection = .{ .start = 4, .end = 5, .cursor = 5 };
+    fns.copying = true;
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqualStrings("#12", clipboard.text.items);
+
+    // the selection moves over the box as over one character
+    fns.focus = true;
+    fns.set_selection = .{ .start = 3, .end = 3, .cursor = 3 };
+    try dvui.testing.settle(fns.frame);
+    fns.focus = false;
+    try dvui.testing.pressKey(.right, .lshift);
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqual(3, fns.selection.start);
+    try std.testing.expectEqual(6, fns.selection.end);
+    try std.testing.expectEqual(6, fns.selection.cursor);
+    try dvui.testing.pressKey(.left, .lshift);
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqual(Selection{ .start = 3, .end = 3, .cursor = 3 }, fns.selection);
+
+    // the widget that draws the box takes the click and the focus
+    try dvui.testing.moveTo("chip");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expect(fns.clicked);
+    try dvui.testing.expectFocused("chip");
+}
+
+test "a block box has a line of its own as wide as the line, and is selected, copied and clicked whole" {
+    var t = try dvui.testing.init(.{ .window_size = .{ .w = 300, .h = 200 } });
+    defer t.deinit();
+    var clipboard = dvui.Clipboard.init(std.testing.allocator);
+    defer clipboard.deinit();
+    t.window.clipboard = &clipboard;
+
+    const fns = struct {
+        var set_selection: ?Selection = null;
+        var copying = false;
+        var box: ?Box = null;
+        var selection: Selection = .{};
+        var line_height: f32 = 0;
+        var line_width: f32 = 0;
+        var after_y: f32 = 0;
+        var clicked = false;
+
+        fn frame() !dvui.App.Result {
+            var tl = dvui.textLayout(@src(), .{}, .{ .expand = .horizontal });
+            if (set_selection) |s| tl.selection.* = s;
+            set_selection = null;
+            if (copying) tl.copy();
+            copying = false;
+
+            line_height = tl.data().options.fontGet().lineHeight();
+            line_width = tl.data().contentRect().w;
+            tl.addText("ab ", .{});
+            box = tl.addBox(.{ .text = "[t]\n", .size = .{ .w = 20, .h = 30 }, .block = true });
+            if (box) |b| {
+                if (dvui.button(@src(), "", .{}, .{ .rect = b.rect, .tag = "block" })) clicked = true;
+            }
+            tl.addText("cd", .{});
+            after_y = tl.insert_pt.y;
+            selection = tl.selection.*;
+            tl.deinit();
+            return .ok;
+        }
+    };
+
+    try dvui.testing.settle(fns.frame);
+    const block = fns.box.?.rect;
+    try std.testing.expectEqual(0, block.x);
+    try std.testing.expect(block.y >= fns.line_height);
+    // the line before it keeps the height of its text
+    try std.testing.expect(block.y < block.h);
+    try std.testing.expectApproxEqAbs(fns.line_width, block.w, 0.01);
+    try std.testing.expectEqual(30, block.h);
+    // the text after it starts on the next line
+    try std.testing.expect(fns.after_y >= block.y + block.h);
+
+    fns.set_selection = .{ .start = 4, .end = 5, .cursor = 5 };
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqual(3, fns.selection.start);
+    try std.testing.expectEqual(7, fns.selection.end);
+    try std.testing.expect(fns.box.?.selected);
+
+    fns.set_selection = .{ .start = 0, .end = 9, .cursor = 9 };
+    fns.copying = true;
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expectEqualStrings("ab [t]\ncd", clipboard.text.items);
+
+    try dvui.testing.moveTo("block");
+    try dvui.testing.click(.left);
+    try dvui.testing.settle(fns.frame);
+    try std.testing.expect(fns.clicked);
+    try dvui.testing.expectFocused("block");
 }
