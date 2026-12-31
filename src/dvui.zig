@@ -1342,38 +1342,106 @@ pub fn refresh(win: ?*Window, src: std.builtin.SourceLocation, id: ?Id) void {
 /// between each other.
 pub const Clipboard = struct {
     gpa: std.mem.Allocator,
+    /// The plain text of the copy.
     text: std.ArrayList(u8) = .empty,
+    /// The formats of the copy other than plain text, each owning its MIME
+    /// type and data.
+    formats: std.ArrayList(ClipboardFormat) = .empty,
+    /// The text of the primary selection, which a window uses in place of the
+    /// system's where the backend has one (`primarySelectionHas`).
+    primary: std.ArrayList(u8) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) Clipboard {
         return .{ .gpa = gpa };
     }
 
     pub fn deinit(self: *Clipboard) void {
+        self.formatsClear();
+        self.formats.deinit(self.gpa);
         self.text.deinit(self.gpa);
+        self.primary.deinit(self.gpa);
         self.* = undefined;
     }
 
     /// Replaces what it holds with `text`; an empty text leaves it empty.
     pub fn set(self: *Clipboard, text: []const u8) std.mem.Allocator.Error!void {
+        self.formatsClear();
         self.text.clearRetainingCapacity();
         try self.text.appendSlice(self.gpa, text);
+    }
+
+    /// Replaces what it holds with one copy in each of `formats`. The format
+    /// of plain text, if `formats` holds one, becomes its `text`.
+    pub fn setFormats(self: *Clipboard, formats: []const ClipboardFormat) std.mem.Allocator.Error!void {
+        self.formatsClear();
+        self.text.clearRetainingCapacity();
+        for (formats) |f| {
+            if (clipboardMimeIsText(f.mime_type)) {
+                self.text.clearRetainingCapacity();
+                try self.text.appendSlice(self.gpa, f.data);
+                continue;
+            }
+            const mime_type = try self.gpa.dupe(u8, f.mime_type);
+            errdefer self.gpa.free(mime_type);
+            const data_copy = try self.gpa.dupe(u8, f.data);
+            errdefer self.gpa.free(data_copy);
+            try self.formats.append(self.gpa, .{ .mime_type = mime_type, .data = data_copy });
+        }
+    }
+
+    /// Returns the data it holds in the format `mime_type`, or null if it
+    /// holds none in that format.
+    pub fn get(self: *const Clipboard, mime_type: []const u8) ?[]const u8 {
+        if (clipboardMimeIsText(mime_type)) return if (self.hasText()) self.text.items else null;
+        for (self.formats.items) |f| {
+            if (std.mem.eql(u8, f.mime_type, mime_type)) return f.data;
+        }
+        return null;
     }
 
     /// Whether it holds text.
     pub fn hasText(self: *const Clipboard) bool {
         return self.text.items.len > 0;
     }
+
+    fn formatsClear(self: *Clipboard) void {
+        for (self.formats.items) |f| {
+            self.gpa.free(f.mime_type);
+            self.gpa.free(f.data);
+        }
+        self.formats.clearRetainingCapacity();
+    }
 };
+
+/// One format of a copy: `data` in the format the MIME type `mime_type`
+/// names, as "text/html" or "text/plain".
+pub const ClipboardFormat = struct {
+    mime_type: []const u8,
+    data: []const u8,
+};
+
+/// The MIME type of plain text in UTF-8, the format `clipboardTextSet` sets
+/// and a paste reads.
+pub const clipboard_text_mime = "text/plain";
+
+/// True if `mime_type` names plain text, as "text/plain" and
+/// "text/plain;charset=utf-8" do.
+pub fn clipboardMimeIsText(mime_type: []const u8) bool {
+    if (!std.ascii.startsWithIgnoreCase(mime_type, clipboard_text_mime)) return false;
+    const rest = mime_type[clipboard_text_mime.len..];
+    return rest.len == 0 or rest[0] == ';';
+}
 
 /// Request clipboard contents be delivered as a text event in a later frame.
 ///
 /// Only valid between `Window.begin`and `Window.end`.
 pub fn clipboardPasteRequest() void {
     const cw = currentWindow();
+    // the text arrives in the next frame's begin, which is drawn to take it
+    refresh(null, @src(), null);
     if (cw.clipboard != null) {
-        // handled in Window.begin, of a frame that is drawn to take the text
+        // handled in Window.begin
         cw.clipboard_paste_requested = true;
-        refresh(null, @src(), null);
         return;
     }
     cw.backend.clipboardPasteRequest() catch |err| {
@@ -1381,12 +1449,45 @@ pub fn clipboardPasteRequest() void {
     };
 }
 
+/// True if the system has a primary selection, the text selected last that a
+/// middle click pastes, as X11 and Wayland do. Elsewhere `primarySelectionSet`
+/// does nothing and `primarySelectionText` returns an empty text.
+///
+/// Only valid between `Window.begin`and `Window.end`.
+pub fn primarySelectionHas() bool {
+    return currentWindow().backend.primarySelectionHas();
+}
+
+/// Returns the text of the primary selection, or an empty text if the system
+/// has none (`primarySelectionHas`).
+///
 /// Only valid between `Window.begin`and `Window.end`.
 pub fn primarySelectionText() []const u8 {
     const cw = currentWindow();
+    if (!cw.backend.primarySelectionHas()) return "";
+    if (cw.clipboard) |own| return own.primary.items;
     return cw.backend.primarySelectionText() catch |err| blk: {
         logError(@src(), err, "Could not get primary selection text", .{});
         break :blk "";
+    };
+}
+
+/// Puts `text` on the primary selection, if the system has one
+/// (`primarySelectionHas`). A widget calls it when a selection the person
+/// made ends or changes, as `TextLayoutWidget` does.
+///
+/// Only valid between `Window.begin`and `Window.end`.
+pub fn primarySelectionSet(text: []const u8) void {
+    const cw = currentWindow();
+    if (!cw.backend.primarySelectionHas()) return;
+    if (cw.clipboard) |own| {
+        own.primary.clearRetainingCapacity();
+        own.primary.appendSlice(own.gpa, text) catch |err|
+            logError(@src(), err, "Could not set primary selection", .{});
+        return;
+    }
+    cw.backend.primarySelectionSet(text) catch |err| {
+        logError(@src(), err, "Could not set primary selection", .{});
     };
 }
 
@@ -1411,6 +1512,38 @@ pub fn clipboardTextSet(text: []const u8) void {
     }
     cw.backend.clipboardTextSet(text) catch |err| {
         logError(@src(), err, "Could not set clipboard text '{s}'", .{text});
+    };
+}
+
+/// Sets the system clipboard to one copy in each of `formats`, as a text in
+/// HTML and in plain text, for each program that pastes to read the format
+/// it asks for. A paste of text (`clipboardPasteRequest`) reads the format of
+/// plain text (`clipboardMimeIsText`). A backend that holds text alone keeps
+/// that format and drops the others.
+///
+/// Only valid between `Window.begin`and `Window.end`.
+pub fn clipboardFormatsSet(formats: []const ClipboardFormat) void {
+    const cw = currentWindow();
+    if (cw.clipboard) |own| {
+        own.setFormats(formats) catch |err| logError(@src(), err, "Could not set clipboard formats", .{});
+        return;
+    }
+    cw.backend.clipboardFormatsSet(formats) catch |err| {
+        logError(@src(), err, "Could not set clipboard formats", .{});
+    };
+}
+
+/// Returns what the system clipboard holds in the format `mime_type`, in the
+/// frame's arena, or null if it holds nothing in that format or the backend
+/// can't read it at once, as a backend that reads text only by a paste.
+///
+/// Only valid between `Window.begin`and `Window.end`.
+pub fn clipboardFormatGet(mime_type: []const u8) ?[]const u8 {
+    const cw = currentWindow();
+    if (cw.clipboard) |own| return own.get(mime_type);
+    return cw.backend.clipboardFormatGet(mime_type) catch |err| blk: {
+        logError(@src(), err, "Could not get clipboard format {s}", .{mime_type});
+        break :blk null;
     };
 }
 
@@ -1492,6 +1625,117 @@ test "a window's own clipboard takes a copy and gives a paste, on every backend"
     Local.command = .paste;
     try testing.settle(Local.frame);
     try std.testing.expectEqualStrings("oneone", Local.text);
+}
+
+test "a copy in two formats is read back by each, and a paste of text reads its text" {
+    // the testing backend keeps a clipboard of its own; another backend's is
+    // the person's, which a test never touches
+    if (backend.kind != .testing) return error.SkipZigTest;
+    var t = try testing.init(.{});
+    defer t.deinit();
+
+    const Local = struct {
+        var copy = false;
+        var paste = false;
+        var html: ?[]const u8 = null;
+        var plain: ?[]const u8 = null;
+        var other: ?[]const u8 = null;
+        var html_buf: [64]u8 = undefined;
+        var plain_buf: [64]u8 = undefined;
+        var text: []const u8 = "";
+        fn frame() !App.Result {
+            if (copy) clipboardFormatsSet(&.{
+                .{ .mime_type = "text/html", .data = "<b>bold</b>" },
+                .{ .mime_type = clipboard_text_mime, .data = "bold" },
+            });
+            copy = false;
+            html = keep(&html_buf, clipboardFormatGet("text/html"));
+            plain = keep(&plain_buf, clipboardFormatGet("text/plain;charset=utf-8"));
+            other = clipboardFormatGet("image/png");
+
+            var entry: TextEntryWidget = undefined;
+            entry.init(@src(), .{}, .{ .tag = "entry" });
+            defer entry.deinit();
+            if (paste) entry.paste();
+            paste = false;
+            entry.processEvents();
+            entry.draw();
+            text = entry.textGet();
+            return .ok;
+        }
+        fn keep(buf: []u8, got: ?[]const u8) ?[]const u8 {
+            const d = got orelse return null;
+            @memcpy(buf[0..d.len], d);
+            return buf[0..d.len];
+        }
+    };
+
+    try testing.settle(Local.frame);
+    try std.testing.expectEqual(null, Local.html);
+    Local.copy = true;
+    try testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("<b>bold</b>", Local.html.?);
+    try std.testing.expectEqualStrings("bold", Local.plain.?);
+    try std.testing.expectEqual(null, Local.other);
+
+    try testing.pressKey(.tab, .none);
+    try testing.settle(Local.frame);
+    Local.paste = true;
+    try testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("bold", Local.text);
+}
+
+test "a middle click in a text entry pastes the primary selection where it clicks" {
+    // the testing backend holds a primary selection of its own; another
+    // backend's is the person's, which a test never touches
+    if (backend.kind != .testing) return error.SkipZigTest;
+    var t = try testing.init(.{});
+    defer t.deinit();
+
+    const Local = struct {
+        var set: ?[]const u8 = null;
+        var primary: []const u8 = "";
+        var buf: [64]u8 = undefined;
+        var text: []const u8 = "";
+        fn frame() !App.Result {
+            if (set) |s| primarySelectionSet(s);
+            set = null;
+            {
+                var entry: TextEntryWidget = undefined;
+                entry.init(@src(), .{}, .{ .tag = "entry" });
+                defer entry.deinit();
+                entry.processEvents();
+                entry.draw();
+                text = entry.textGet();
+            }
+            const p = primarySelectionText();
+            @memcpy(buf[0..p.len], p);
+            primary = buf[0..p.len];
+            return .ok;
+        }
+    };
+
+    try testing.settle(Local.frame);
+    try testing.pressKey(.tab, .none);
+    try testing.settle(Local.frame);
+    try testing.writeText("ab");
+    try testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("", Local.primary);
+
+    // a selection in the entry is put on the primary selection
+    try testing.pressKey(.a, .lcontrol);
+    try testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("ab", Local.primary);
+
+    // the cursor at the start, a middle click past the text pastes at its end
+    Local.set = "xyz";
+    try testing.pressKey(.home, .none);
+    try testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("xyz", Local.primary);
+    try testing.moveTo("entry");
+    try testing.click(.middle);
+    try testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("abxyz", Local.text);
 }
 
 pub const OpenURLOptions = struct {

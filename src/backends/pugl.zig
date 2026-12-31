@@ -113,6 +113,8 @@ pub fn clipboardHasText(_: *PuglBackend) bool {
     return true;
 }
 
+/// Sets the clipboard's text. pugl sets one type at a time, so a copy in
+/// several formats keeps its plain text, and the primary selection is left alone.
 pub fn clipboardTextSet(self: *PuglBackend, text: []const u8) dvui.Backend.GenericError!void {
     self.view.setClipboard(u8, .general, "text/plain", text) catch return error.BackendError;
 }

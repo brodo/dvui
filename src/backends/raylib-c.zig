@@ -549,6 +549,8 @@ pub fn clipboardHasText(_: *RaylibBackend) bool {
     return true;
 }
 
+/// Sets the clipboard's text. raylib holds text alone, so a copy in several
+/// formats keeps its plain text, and it has no primary selection.
 pub fn clipboardTextSet(self: *RaylibBackend, text: []const u8) !void {
     const c_text = try self.arena.dupeSentinel(u8, text, 0);
     defer self.arena.free(c_text);

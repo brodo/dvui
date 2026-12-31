@@ -1070,6 +1070,8 @@ pub fn clipboardHasText(_: Context) bool {
     return win32.IsClipboardFormatAvailable(@backingInt(win32.CF_UNICODETEXT)) != 0;
 }
 
+/// Sets the clipboard's text. The backend holds text alone, so a copy in
+/// several formats keeps its plain text, and Windows has no primary selection.
 pub fn clipboardTextSet(self: Context, text: []const u8) !void {
     const state = stateFromHwnd(hwndFromContext(self));
     boolToErr(win32.OpenClipboard(hwndFromContext(self)), "OpenClipboard in clipboardTextSet") catch return;

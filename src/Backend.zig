@@ -266,11 +266,43 @@ pub fn clipboardPasteRequest(self: Backend) GenericError!void {
     try self.impl.clipboardPasteRequest();
 }
 
+/// True if the system has a primary selection, as X11 and Wayland do. False
+/// on a backend that doesn't say.
+pub fn primarySelectionHas(self: Backend) bool {
+    if (comptime !@hasDecl(Implementation, "primarySelectionHas")) return false;
+    return self.impl.primarySelectionHas();
+}
+
 /// Get the primary-selection text (X11/Wayland middle-click buffer).
 /// Empty on unsupported backends.
 pub fn primarySelectionText(self: Backend) GenericError![]const u8 {
     if (comptime !@hasDecl(Implementation, "primarySelectionText")) return &.{};
     return try self.impl.primarySelectionText();
+}
+
+/// Puts `text` on the primary selection. Does nothing on a backend that has
+/// none.
+pub fn primarySelectionSet(self: Backend, text: []const u8) GenericError!void {
+    if (comptime !@hasDecl(Implementation, "primarySelectionSet")) return;
+    return self.impl.primarySelectionSet(text);
+}
+
+/// Sets the clipboard to one copy in each of `formats`. A backend that holds
+/// text alone sets the format of plain text (`dvui.clipboardMimeIsText`), and
+/// nothing if `formats` holds none.
+pub fn clipboardFormatsSet(self: Backend, formats: []const dvui.ClipboardFormat) GenericError!void {
+    if (comptime @hasDecl(Implementation, "clipboardFormatsSet")) return self.impl.clipboardFormatsSet(formats);
+    for (formats) |f| {
+        if (dvui.clipboardMimeIsText(f.mime_type)) return self.impl.clipboardTextSet(f.data);
+    }
+}
+
+/// Returns what the clipboard holds in the format `mime_type`, in the arena
+/// of the frame, or null if it holds nothing in that format. Null on a backend
+/// that reads the clipboard only by a paste.
+pub fn clipboardFormatGet(self: Backend, mime_type: []const u8) GenericError!?[]const u8 {
+    if (comptime !@hasDecl(Implementation, "clipboardFormatGet")) return null;
+    return self.impl.clipboardFormatGet(mime_type);
 }
 
 /// Whether the clipboard holds text, told without reading it. A backend

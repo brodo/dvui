@@ -1155,10 +1155,139 @@ pub fn clipboardTextSet(self: *SDLBackend, text: []const u8) !void {
     try toErr(c.SDL_SetClipboardText(c_text.ptr), "SDL_SetClipboardText in clipboardTextSet");
 }
 
+/// Sets the clipboard to one copy in each of `formats`, each offered by its
+/// MIME type and the format of plain text by every name SDL reads text by. SDL
+/// asks for a format's data only when a program pastes it. SDL2 holds text
+/// alone, and keeps the format of plain text.
+///
+/// On Windows SDL names each format other than text by its MIME type, which
+/// programs that read the system's own names, as "HTML Format", don't ask for.
+pub fn clipboardFormatsSet(self: *SDLBackend, formats: []const dvui.ClipboardFormat) !void {
+    if (!sdl3) {
+        for (formats) |f| {
+            if (dvui.clipboardMimeIsText(f.mime_type)) return self.clipboardTextSet(f.data);
+        }
+        return;
+    }
+    if (formats.len == 0) return;
+
+    const offer = try ClipboardOffer.create(formats);
+    var mime_types: std.ArrayList([*c]const u8) = .empty;
+    defer mime_types.deinit(self.arena);
+    for (offer.formats) |f| {
+        try mime_types.append(self.arena, f.mime_type.ptr);
+        if (dvui.clipboardMimeIsText(f.mime_type)) {
+            for (ClipboardOffer.text_names) |name| try mime_types.append(self.arena, name.ptr);
+        }
+    }
+    // SDL copies the list, and keeps the offer until it calls its cleanup,
+    // when the clipboard is cleared or set again, also if this call fails
+    const types = mime_types.items;
+    try toErr(
+        c.SDL_SetClipboardData(&ClipboardOffer.data, &ClipboardOffer.cleanup, offer, types.ptr, types.len),
+        "SDL_SetClipboardData in clipboardFormatsSet",
+    );
+}
+
+/// The formats of a copy that SDL asks for while another program pastes
+/// them, held outside the frame's arena until SDL lets them go.
+const ClipboardOffer = struct {
+    arena: std.heap.ArenaAllocator,
+    formats: []const Format,
+
+    const Format = struct { mime_type: [:0]const u8, data: []const u8 };
+
+    /// The names besides "text/plain" that SDL and other programs read text by
+    const text_names = [_][:0]const u8{ "text/plain;charset=utf-8", "UTF8_STRING", "TEXT", "STRING" };
+
+    fn create(formats: []const dvui.ClipboardFormat) !*ClipboardOffer {
+        const offer = try std.heap.c_allocator.create(ClipboardOffer);
+        offer.* = .{ .arena = .init(std.heap.c_allocator), .formats = &.{} };
+        errdefer destroy(offer);
+        const alloc = offer.arena.allocator();
+        const copies = try alloc.alloc(Format, formats.len);
+        for (formats, copies) |f, *copy| {
+            copy.* = .{ .mime_type = try alloc.dupeSentinel(u8, f.mime_type, 0), .data = try alloc.dupe(u8, f.data) };
+        }
+        offer.formats = copies;
+        return offer;
+    }
+
+    fn destroy(offer: *ClipboardOffer) void {
+        offer.arena.deinit();
+        std.heap.c_allocator.destroy(offer);
+    }
+
+    /// Returns the data of the format SDL asks for by `mime_type`, the format
+    /// of plain text for each of `text_names`, or none if `mime_type` is null,
+    /// as it is when the clipboard is cleared.
+    fn data(userdata: ?*anyopaque, mime_type: [*c]const u8, size: [*c]usize) callconv(.c) ?*const anyopaque {
+        size.* = 0;
+        const offer: *ClipboardOffer = @ptrCast(@alignCast(userdata orelse return null));
+        if (mime_type == null) return null;
+        const asked = std.mem.span(mime_type);
+        const text_asked = dvui.clipboardMimeIsText(asked) or for (text_names) |name| {
+            if (std.mem.eql(u8, name, asked)) break true;
+        } else false;
+        for (offer.formats) |f| {
+            if (std.mem.eql(u8, f.mime_type, asked) or (text_asked and dvui.clipboardMimeIsText(f.mime_type))) {
+                size.* = f.data.len;
+                return f.data.ptr;
+            }
+        }
+        return null;
+    }
+
+    fn cleanup(userdata: ?*anyopaque) callconv(.c) void {
+        destroy(@ptrCast(@alignCast(userdata orelse return)));
+    }
+};
+
+/// Returns a copy in the frame's arena of what the clipboard holds in the
+/// format `mime_type`, or null if it holds nothing in that format. SDL2 reads
+/// text alone.
+pub fn clipboardFormatGet(self: *SDLBackend, mime_type: []const u8) !?[]const u8 {
+    if (!sdl3) {
+        if (!dvui.clipboardMimeIsText(mime_type) or c.SDL_HasClipboardText() != c.SDL_TRUE) return null;
+        const p = c.SDL_GetClipboardText();
+        defer c.SDL_free(p);
+        return try self.arena.dupe(u8, std.mem.span(p));
+    }
+    const mime_z = try self.arena.dupeSentinel(u8, mime_type, 0);
+    defer self.arena.free(mime_z);
+    if (!c.SDL_HasClipboardData(mime_z.ptr)) return null;
+    var size: usize = 0;
+    const p = c.SDL_GetClipboardData(mime_z.ptr, &size) orelse return null;
+    defer c.SDL_free(p);
+    const bytes: [*]const u8 = @ptrCast(p);
+    return try self.arena.dupe(u8, bytes[0..size]);
+}
+
+/// True if the system has a primary selection: SDL3 on X11 or Wayland. SDL3
+/// elsewhere keeps a text set there only for the program itself.
+pub fn primarySelectionHas(_: *SDLBackend) bool {
+    if (!sdl3) return false;
+    const p = c.SDL_GetCurrentVideoDriver();
+    if (p == null) return false;
+    const driver = std.mem.span(p);
+    return std.mem.eql(u8, driver, "x11") or std.mem.eql(u8, driver, "wayland");
+}
+
+/// Puts `text` on the X11/Wayland PRIMARY selection, which programs paste
+/// with the middle button. Does nothing where there is none.
+pub fn primarySelectionSet(self: *SDLBackend, text: []const u8) !void {
+    if (!sdl3) return;
+    if (!self.primarySelectionHas()) return;
+    const c_text = try self.arena.dupeSentinel(u8, text, 0);
+    defer self.arena.free(c_text);
+    try toErr(c.SDL_SetPrimarySelectionText(c_text.ptr), "SDL_SetPrimarySelectionText in primarySelectionSet");
+}
+
 /// The X11/Wayland PRIMARY selection (different buffer from clipboard).
 pub fn primarySelectionText(self: *SDLBackend) ![]const u8 {
     // SDL2, macOS, Windows don't have it.
     if (!sdl3) return &.{};
+    if (!self.primarySelectionHas()) return &.{};
 
     if (!c.SDL_HasPrimarySelectionText()) return &.{};
     const p = c.SDL_GetPrimarySelectionText();

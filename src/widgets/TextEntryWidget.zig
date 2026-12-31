@@ -262,6 +262,9 @@ history_paused: bool = false,
 history_sel_before: ?TextEditHistory.Selection = null,
 /// Set by `paste` until the text pasted arrives, which is a step of its own.
 paste_pending: *bool = undefined,
+// true if the primary selection is pasted in the next frame, once a middle
+// click moved the cursor to its place
+primary_paste_pending: *bool = undefined,
 /// The text an input method composes, from frame to frame.
 composition: *Composition = undefined,
 
@@ -344,6 +347,7 @@ pub fn init(self: *TextEntryWidget, src: std.builtin.SourceLocation, init_opts: 
     self.data().register();
 
     self.paste_pending = dvui.dataGetPtrDefault(null, self.data().id, "_paste_pending", bool, false);
+    self.primary_paste_pending = dvui.dataGetPtrDefault(null, self.data().id, "_primary_paste_pending", bool, false);
     self.composition = dvui.dataGetPtrDefault(null, self.data().id, "_composition", Composition, .{});
     // a text the program changed or shortened ends the composition
     if (self.composition.end > self.len) self.composition.* = .{};
@@ -397,6 +401,9 @@ pub fn init(self: *TextEntryWidget, src: std.builtin.SourceLocation, init_opts: 
         .cache_layout = self.init_opts.cache_layout,
         .focused = self.data().id == dvui.focusedWidgetId(),
         .show_touch_draggables = (self.len > 0),
+        // the layout of a password holds the password characters, and the
+        // password is never put on the primary selection
+        .primary_selection = if (self.init_opts.password_char == null) .owner else .none,
     }, self.data().options.strip().override(.{
         .role = .none,
         .expand = .both,
@@ -510,6 +517,10 @@ fn grayed(opts: Options) Options {
 
 pub fn processEvents(self: *TextEntryWidget) void {
     if (self.init_opts.disabled) return;
+    if (self.primary_paste_pending.*) {
+        self.primary_paste_pending.* = false;
+        self.pastePrimary();
+    }
     const evts = dvui.events();
     for (evts) |*e| {
         if (!self.matchEvent(e))
@@ -1633,7 +1644,14 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
             } else if (me.action == .press and me.button == .middle) {
                 e.handle(@src(), self.data());
                 dvui.focusWidget(self.data().id, null, e.num);
-                self.pastePrimary();
+                if (!self.init_opts.disabled and dvui.primarySelectionHas()) {
+                    // the cursor moves to the click in this frame's layout,
+                    // and the next frame pastes there
+                    const p = self.textLayout.data().contentRectScale().pointFromPhysical(me.p);
+                    self.textLayout.sel_move = .{ .mouse = .{ .down_pt = p } };
+                    self.primary_paste_pending.* = true;
+                    dvui.refresh(null, @src(), self.data().id);
+                }
             }
         },
         else => {},
@@ -1803,8 +1821,13 @@ pub fn paste(self: *TextEntryWidget) void {
     dvui.clipboardPasteRequest();
 }
 
+/// Inserts the text of the primary selection at the cursor, as one step of
+/// the history. Inserts nothing on a system without a primary selection.
 pub fn pastePrimary(self: *TextEntryWidget) void {
-    self.insertLines(dvui.primarySelectionText(), false, .other);
+    if (self.init_opts.disabled) return;
+    const text = dvui.primarySelectionText();
+    if (text.len == 0) return;
+    self.insertLines(text, false, .other);
 }
 
 /// Puts `new` in place of the text an input method composes, or of the
@@ -1979,6 +2002,13 @@ pub fn deinit(self: *TextEntryWidget) void {
     // set clip back to what textLayout had, because it might need it to set
     // the mouse cursor
     dvui.clipSet(self.textClip);
+    if (!self.textLayout.add_text_done) self.textLayout.addTextDone(.{});
+    if (self.textLayout.primary_selection_due) {
+        // the layout may hold highlighted pieces or skip what is not shown,
+        // so the text selected is taken from the entry's own
+        const sel = self.textLayout.selectionGet(self.len);
+        dvui.primarySelectionSet(self.text[sel.start..sel.end]);
+    }
     self.textLayout.deinit();
     self.scroll.deinit();
 
