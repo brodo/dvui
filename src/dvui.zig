@@ -4058,12 +4058,12 @@ pub fn toastDisplay(id: Id) !void {
 
     var animator = dvui.animate(@src(), .{ .kind = .alpha, .duration = 500_000 }, .{ .id_extra = id.asUsize(), .gravity_x = 0.5 });
     defer animator.deinit();
-    var label_wd: WidgetData = undefined;
-
-    dvui.labelNoFmt(@src(), message, .{}, .{ .background = true, .corners = .all(1000), .padding = .{ .x = 16, .y = 8, .w = 16, .h = 8 }, .data_out = &label_wd });
-    if (label_wd.accesskit_node()) |ak_node| {
-        AccessKit.nodeSetLive(ak_node, AccessKit.Live.polite);
-    }
+    dvui.labelNoFmt(@src(), message, .{}, .{
+        .background = true,
+        .corners = .all(1000),
+        .padding = .{ .x = 16, .y = 8, .w = 16, .h = 8 },
+        .access = .{ .live = .polite },
+    });
     if (dvui.timerDone(id)) {
         animator.startEnd();
     }

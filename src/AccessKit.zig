@@ -28,6 +28,9 @@ text_runs: std.ArrayList(TextRunOptions) = .empty,
 text_run_prev_parent_id: dvui.Id = .zero,
 // Did the previous textrun end on a word_break?
 text_run_prev_wordbreak: bool = true,
+// The count of tree updates sent.  A node sent in one update stays in the tree
+// in the next without being sent again, as long as its parent lists it.
+updates: u64 = 0,
 // The node id of the row containing the current grid cell.
 grid_cell_row: dvui.Id = .zero,
 
@@ -290,6 +293,10 @@ fn nodeSetAccess(ak_node: *Node, access: dvui.Options.Access) void {
     if (access.position) |position| nodeSetPositionInSet(ak_node, position);
     if (access.set_size) |size| nodeSetSizeOfSet(ak_node, size);
     if (access.multiselectable) nodeSetMultiselectable(ak_node);
+    if (access.live) |live| nodeSetLive(ak_node, switch (live) {
+        .polite => Live.polite,
+        .assertive => Live.assertive,
+    });
 }
 
 /// Return the node of the nearest parent widget that has a non-null accesskit node.
@@ -319,9 +326,9 @@ pub fn nodeIdFromNode(self: *AccessKit, node: *Node) ?dvui.Id {
 
 /// Character positions and lengths of rendered text.
 pub const CharPositionInfo = struct {
-    l: u8, // length (height)
+    l: u8, // length in bytes
     w: f32, // width
-    x: f32, // x pos
+    x: f32, // x pos, from the left of the run's rect
 };
 
 /// Created for each text run
@@ -338,70 +345,368 @@ pub const TextRunOptions = struct {
     line: usize,
     /// byte offset of this run within the widget's text
     byte_offset: usize,
+    /// The point the run's bounds are measured from, in physical pixels.  The
+    /// node of the text moves its children by it, so that a run keeps its
+    /// bounds while the text scrolls.
+    origin: dvui.Point.Physical = .{},
+    /// The run's text, a copy on the arena that the run takes as it is filled.
+    text: []const u8 = "",
 };
 
+/// The most characters a text run holds.  AccessKit gives where each word of a
+/// run starts as a u8.
+pub const run_max_characters = 255;
+
+/// Returns the length in bytes of the first run of `text`, which ends after
+/// its first newline or after `run_max_characters` characters, whichever
+/// comes first.  Returns `text.len` if neither comes.
+pub fn runLength(text: []const u8) usize {
+    var byte: usize = 0;
+    var characters: usize = 0;
+    while (byte < text.len and characters < run_max_characters) : (characters += 1) {
+        const ch = text[byte];
+        byte += std.unicode.utf8ByteSequenceLength(ch) catch 1;
+        if (ch == '\n') break;
+    }
+    return @min(byte, text.len);
+}
+
+/// Returns the count of characters in `text`.
+pub fn characterCount(text: []const u8) usize {
+    var byte: usize = 0;
+    var count: usize = 0;
+    while (byte < text.len) : (count += 1) {
+        byte += std.unicode.utf8ByteSequenceLength(text[byte]) catch 1;
+    }
+    return count;
+}
+
+/// A place in a text run that is given in pieces, as `runLength` splits it.
+pub const PiecePosition = struct {
+    /// The piece, 0 for the first.
+    piece: usize,
+    /// The character index within the piece.
+    character: usize,
+};
+
+/// Returns the piece of the run `text` that holds byte `byte`, and the
+/// character index of that byte within it.  A byte at the end of a piece that
+/// is not the last is the first of the next piece.  If `byte` is at the end of
+/// `text` or past it, returns the end of the last piece.
+pub fn piecePosition(text: []const u8, byte: usize) PiecePosition {
+    var start: usize = 0;
+    var piece: usize = 0;
+    while (true) : (piece += 1) {
+        const end = start + runLength(text[start..]);
+        if (byte < end or end >= text.len) {
+            return .{ .piece = piece, .character = characterCount(text[start..@max(start, @min(byte, end))]) };
+        }
+        start = end;
+    }
+}
+
+/// Returns the id of the node of piece `piece` of the text run with id `id`.
+/// The first piece is the run's own node.
+pub fn pieceId(id: dvui.Id, piece: usize) dvui.Id {
+    if (piece == 0) return id;
+    return id.update(std.mem.asBytes(&piece));
+}
+
+/// Where the words of a text run start.
+pub const WordStarts = struct {
+    /// The character index of each word's start, the first `len` of them.
+    starts: [run_max_characters]u8 = undefined,
+    len: usize = 0,
+    /// True if the run ends in a character that breaks words.
+    ends_in_break: bool,
+};
+
+/// Returns where each word of the run `text` starts, of its first
+/// `run_max_characters` characters.  A word holds all the punctuation that
+/// follows it, so `abc"$.` is one word of 6 characters.  If `after_break` is
+/// true, the text before the run ends in a character that breaks words, so a
+/// word starts at the run's first character unless it breaks words too.
+pub fn wordStarts(text: []const u8, after_break: bool) WordStarts {
+    var result: WordStarts = .{ .ends_in_break = after_break };
+    var character: usize = 0;
+    var byte: usize = 0;
+    while (byte < text.len and character < run_max_characters) : (character += 1) {
+        const ch = text[byte];
+        byte += std.unicode.utf8ByteSequenceLength(ch) catch 1;
+        if (std.mem.findScalar(u8, dvui.TextLayoutWidget.word_breaks, ch) == null) {
+            if (result.ends_in_break) {
+                result.starts[result.len] = @intCast(character);
+                result.len += 1;
+                result.ends_in_break = false;
+            }
+        } else {
+            result.ends_in_break = true;
+        }
+    }
+    return result;
+}
+
+test "a text is given in runs of one line each, of at most 255 characters" {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    for (0..1000) |i| try text.print(std.testing.allocator, "line {d}\n", .{i});
+    try text.appendNTimes(std.testing.allocator, 'x', 300);
+
+    var runs: usize = 0;
+    var start: usize = 0;
+    while (start < text.items.len) : (runs += 1) {
+        const len = runLength(text.items[start..]);
+        const run = text.items[start..][0..len];
+        if (runs < 1000) {
+            var buf: [16]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "line {d}\n", .{runs}), run);
+        }
+        start += len;
+    }
+    // The last line of 300 characters is two runs, of 255 and 45.
+    try std.testing.expectEqual(1002, runs);
+    try std.testing.expectEqual(255, runLength(text.items[text.items.len - 300 ..]));
+}
+
+test "a run counts characters, not bytes" {
+    try std.testing.expectEqual(3, characterCount("äbc"));
+    try std.testing.expectEqual(3, runLength("ä\nb"));
+    try std.testing.expectEqual(0, byteOffset("äb", 0));
+    try std.testing.expectEqual(2, byteOffset("äb", 1));
+}
+
+test "a place in a long run is in the piece that holds it" {
+    const long: [300]u8 = @splat('a');
+    const text: []const u8 = &long;
+    try std.testing.expectEqual(PiecePosition{ .piece = 0, .character = 10 }, piecePosition(text, 10));
+    try std.testing.expectEqual(PiecePosition{ .piece = 1, .character = 0 }, piecePosition(text, 255));
+    try std.testing.expectEqual(PiecePosition{ .piece = 1, .character = 45 }, piecePosition(text, 300));
+    try std.testing.expectEqual(PiecePosition{ .piece = 0, .character = 1 }, piecePosition("äb", 2));
+    try std.testing.expectEqual(PiecePosition{ .piece = 0, .character = 0 }, piecePosition("", 0));
+}
+
+test "the words of a run start after a break, the punctuation after a word among it" {
+    const words = wordStarts("abc def", true);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 4 }, words.starts[0..words.len]);
+    try std.testing.expect(!words.ends_in_break);
+
+    // A run that goes on a word of the run before starts no word there.
+    const going_on = wordStarts("bc def", false);
+    try std.testing.expectEqualSlices(u8, &.{3}, going_on.starts[0..going_on.len]);
+
+    const punctuation = wordStarts("abc\"$. x ", true);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 7 }, punctuation.starts[0..punctuation.len]);
+    try std.testing.expect(punctuation.ends_in_break);
+
+    // Characters count, not bytes.
+    const umlaut = wordStarts("ä ö", true);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 2 }, umlaut.starts[0..umlaut.len]);
+}
+
+test "the pieces of a run have ids of their own, the first the run's" {
+    const id: dvui.Id = @fromBackingInt(42);
+    try std.testing.expectEqual(id, pieceId(id, 0));
+    try std.testing.expect(pieceId(id, 1) != id);
+    try std.testing.expect(pieceId(id, 1) != pieceId(id, 2));
+}
+
+/// Creates a node of role `role` with id `id` as the last child of the node
+/// with id `parent_id`.  Returns null if AccessKit is not on, if the parent has
+/// no node this frame, or if a node with that id is already there.
+fn nodeAddChild(self: *AccessKit, id: dvui.Id, parent_id: dvui.Id, role: Role) ?*Node {
+    const io = dvui.io;
+    self.mutex.lockUncancelable(io);
+    defer self.mutex.unlock(io);
+
+    if (self.status != .on) return null;
+    const parent = self.nodes.get(parent_id) orelse return null;
+    if (self.nodes.contains(id)) return null;
+    const ak_node = nodeNew(role.asU8()) orelse return null;
+    const window: *dvui.Window = @alignCast(@fieldParentPtr("accesskit", self));
+    self.nodes.put(window.gpa, id, ak_node) catch |err| {
+        dvui.logError(@src(), err, "AccessKit: unable to add node", .{});
+        nodeFree(ak_node);
+        return null;
+    };
+    nodePushChild(parent, id.asU64());
+    return ak_node;
+}
+
+/// Fills the node of the text run `opts` with its text, the length of each
+/// character and where each word starts, and links it to the run before it if
+/// both are on the same line.  `bounds`, `widths` and `positions` are left out
+/// if null, as for a run that is not laid out.
+fn textRunFill(
+    self: *AccessKit,
+    ak_node: *Node,
+    opts: TextRunOptions,
+    bounds: ?dvui.Rect.Physical,
+    lengths: []const u8,
+    widths: ?[]const f32,
+    positions: ?[]const f32,
+) void {
+    const window: *dvui.Window = @alignCast(@fieldParentPtr("accesskit", self));
+
+    nodeSetRole(ak_node, Role.text_run.asU8());
+    if (bounds) |r| nodeSetBounds(ak_node, .{ .x0 = r.x, .y0 = r.y, .x1 = r.x + r.w, .y1 = r.y + r.h });
+    nodeSetValueWithLength(ak_node, opts.text.ptr, opts.text.len);
+    nodeSetCharacterLengths(ak_node, lengths.len, lengths.ptr);
+    if (widths) |w| nodeSetCharacterWidths(ak_node, w.len, w.ptr);
+    if (positions) |p| nodeSetCharacterPositions(ak_node, p.len, p.ptr);
+    const words = self.textRunWords(opts);
+    nodeSetWordStarts(ak_node, words.len, &words.starts);
+    nodeSetTextDirection(ak_node, AccessKit.TextDirection.left_to_right);
+    if (self.text_runs.items.len > 0) {
+        const prev_run = self.text_runs.items[self.text_runs.items.len - 1];
+        // text_runs on the same line should be linked together.
+        if (prev_run.node_parent_id == opts.node_parent_id and prev_run.line == opts.line) {
+            nodeSetPreviousOnLine(ak_node, prev_run.node_id.asU64());
+            // A run kept from an earlier frame keeps its links as they were.
+            if (self.nodes.get(prev_run.node_id)) |prev_node| nodeSetNextOnLine(prev_node, opts.node_id.asU64());
+        }
+    }
+    self.text_runs.append(window.gpa, opts) catch {}; // If text run can't be added, selection actions will fail this frame.
+}
+
+/// Returns where the words of the run `opts` start, and records whether it
+/// ends in a word break for the run after it.
+fn textRunWords(self: *AccessKit, opts: TextRunOptions) WordStarts {
+    const after_break = self.text_run_prev_wordbreak or opts.node_parent_id != self.text_run_prev_parent_id;
+    const words = wordStarts(opts.text, after_break);
+    self.text_run_prev_wordbreak = words.ends_in_break;
+    self.text_run_prev_parent_id = opts.node_parent_id;
+    return words;
+}
+
 /// Populate the text_run node with character position and word length details.
+///
+/// `text_info` holds a length, a width and a position for each character of
+/// `text`, and `r` is the run's rect in physical pixels.  A run of more than
+/// `run_max_characters` characters is given in pieces, each a node of its own
+/// after the run's, with the ids `pieceId` returns.
 // SAFETY: This can be called from renderText() outside of window.start() / window.end()
 // text_run_parent will not be set when this happens.
 pub fn textRunPopulate(
     self: *AccessKit,
     text: []const u8,
-    opts: TextRunOptions,
+    opts_in: TextRunOptions,
     text_info: *std.MultiArrayList(CharPositionInfo),
     r: dvui.Rect.Physical,
 ) void {
     const window: *dvui.Window = @alignCast(@fieldParentPtr("accesskit", self));
 
-    // Word lengths include all punctuation for the word. e.g. `abc"$.` has a length of 6.
-    var word_starts: std.ArrayList(u8) = .empty;
-    defer word_starts.deinit(window.arena());
-
-    var prev_char_wordbreak: bool = self.text_run_prev_wordbreak or opts.node_parent_id != self.text_run_prev_parent_id;
-    // word starts count characters, not bytes
-    var character: usize = 0;
-    var i: usize = 0;
-    while (i < text.len) : (character += 1) {
-        const ch = text[i];
-        i += std.unicode.utf8ByteSequenceLength(ch) catch 1;
-        if (std.mem.findScalar(u8, dvui.TextLayoutWidget.word_breaks, ch) == null) {
-            if (prev_char_wordbreak) {
-                // AK TODO: If a line is more than 255 characters, then it needs to be broken up into 2 text runs.
-                word_starts.append(window.arena(), @min(character, std.math.maxInt(u8))) catch {};
-                prev_char_wordbreak = false;
-            }
-        } else {
-            prev_char_wordbreak = true;
-        }
-    }
-    self.text_run_prev_wordbreak = prev_char_wordbreak;
-    self.text_run_prev_parent_id = opts.node_parent_id;
-
-    const ak_node = self.nodes.get(opts.node_id) orelse {
-        log.debug("textRunPopulate called for non-existent node_id {x}:{d} with parent {x}:{d}\n", .{ opts.node_id, opts.node_id, opts.node_parent_id, opts.node_parent_id });
+    if (!self.nodes.contains(opts_in.node_id)) {
+        log.debug("textRunPopulate called for non-existent node_id {x} with parent {x}\n", .{
+            opts_in.node_id,
+            opts_in.node_parent_id,
+        });
         return;
-    };
-    AccessKit.nodeSetRole(ak_node, Role.text_run.asU8());
-    // Make sure text run is at least 1 pixel wide to cater for newlines.
-    nodeSetBounds(ak_node, .{ .x0 = r.x, .y0 = r.y, .x1 = r.x + @max(r.w, 1), .y1 = r.y + r.h });
-    nodeSetValueWithLength(ak_node, text.ptr, text.len);
-    nodeSetCharacterLengths(ak_node, text_info.len, text_info.items(.l).ptr);
-    nodeSetCharacterWidths(ak_node, text_info.len, text_info.items(.w).ptr);
-    nodeSetCharacterPositions(ak_node, text_info.len, text_info.items(.x).ptr);
-    nodeSetWordStarts(ak_node, word_starts.items.len, word_starts.items.ptr);
-    nodeSetTextDirection(ak_node, AccessKit.TextDirection.left_to_right);
-    if (self.text_runs.items.len > 0) {
-        const prev_run = self.text_runs.items[self.text_runs.items.len - 1];
-        const prev_node = self.nodes.get(prev_run.node_id) orelse unreachable;
-
-        // text_runs on the same line should be linked together.
-        if (prev_run.node_parent_id == opts.node_parent_id and
-            prev_run.line == opts.line)
-        {
-            nodeSetPreviousOnLine(ak_node, prev_run.node_id.asU64());
-            nodeSetNextOnLine(prev_node, opts.node_id.asU64());
-        }
     }
-    self.text_runs.append(window.gpa, opts) catch {}; // If text run can't be added, selection actions will fail this frame.
+    const lengths = text_info.items(.l);
+    const widths = text_info.items(.w);
+    const positions = text_info.items(.x);
+    const left = r.x - opts_in.origin.x;
+    const top = r.y - opts_in.origin.y;
+
+    var opts = opts_in;
+    var start: usize = 0;
+    var first_char: usize = 0;
+    var piece: usize = 0;
+    while (true) : (piece += 1) {
+        const len = runLength(text[start..]);
+        const char_end = @min(first_char + characterCount(text[start..][0..len]), text_info.len);
+        const char_start = @min(first_char, char_end);
+        opts.node_id = pieceId(opts_in.node_id, piece);
+        opts.byte_offset = opts_in.byte_offset + start;
+        opts.text = window.arena().dupe(u8, text[start..][0..len]) catch "";
+
+        const ak_node = if (piece == 0)
+            self.nodes.get(opts.node_id).?
+        else
+            self.nodeAddChild(opts.node_id, opts.node_parent_id, .text_run) orelse return;
+
+        // A piece after the first starts where its first character does.
+        const shift: f32 = if (piece == 0 or char_end == char_start) 0 else positions[char_start];
+        const piece_positions = window.arena().alloc(f32, char_end - char_start) catch return;
+        for (piece_positions, positions[char_start..][0..piece_positions.len]) |*p, x| p.* = x - shift;
+        // Make sure text run is at least 1 pixel wide to cater for newlines.
+        const width: f32 = if (piece == 0 and char_end == text_info.len)
+            r.w
+        else if (char_end > char_start)
+            positions[char_end - 1] + widths[char_end - 1] - shift
+        else
+            0;
+        const bounds: dvui.Rect.Physical = .{ .x = left + shift, .y = top, .w = @max(width, 1), .h = r.h };
+        self.textRunFill(
+            ak_node,
+            opts,
+            bounds,
+            lengths[char_start..][0..piece_positions.len],
+            widths[char_start..][0..piece_positions.len],
+            piece_positions,
+        );
+
+        start += len;
+        first_char = char_end;
+        if (start >= text.len) break;
+    }
+}
+
+/// Adds the text run `opts` of `opts.text`, a text that is not laid out, as a
+/// line out of view: its node holds its characters and words, but no bounds.
+/// `opts.text` holds at most one line and `run_max_characters` characters, as
+/// `runLength` measures.
+pub fn textRunAddUnlaid(self: *AccessKit, opts_in: TextRunOptions) void {
+    if (!dvui.accesskit_enabled) return; // Required to defeat @refAllDecls
+    const window: *dvui.Window = @alignCast(@fieldParentPtr("accesskit", self));
+
+    var opts = opts_in;
+    opts.text = window.arena().dupe(u8, opts_in.text) catch "";
+    const ak_node = self.nodeAddChild(opts.node_id, opts.node_parent_id, .text_run) orelse return;
+    const lengths = window.arena().alloc(u8, characterCount(opts.text)) catch return;
+    var byte: usize = 0;
+    for (lengths) |*l| {
+        l.* = std.unicode.utf8ByteSequenceLength(opts.text[byte]) catch 1;
+        byte += l.*;
+    }
+    self.textRunFill(ak_node, opts, null, lengths, null, null);
+}
+
+/// Keeps the nodes of the text run `opts`, which an earlier frame sent and
+/// which have not changed since, in the tree as children of their parent, in
+/// the place the run takes now.  Its pieces are kept as `textRunPopulate`
+/// split them.  The nodes keep the links they were sent with.
+pub fn textRunRetain(self: *AccessKit, opts_in: TextRunOptions) void {
+    if (!dvui.accesskit_enabled) return; // Required to defeat @refAllDecls
+    const window: *dvui.Window = @alignCast(@fieldParentPtr("accesskit", self));
+    const io = dvui.io;
+
+    const parent = self.nodes.get(opts_in.node_parent_id) orelse return;
+    var opts = opts_in;
+    var start: usize = 0;
+    var piece: usize = 0;
+    while (true) : (piece += 1) {
+        const len = runLength(opts_in.text[start..]);
+        opts.node_id = pieceId(opts_in.node_id, piece);
+        opts.byte_offset = opts_in.byte_offset + start;
+        opts.text = window.arena().dupe(u8, opts_in.text[start..][0..len]) catch "";
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            nodePushChild(parent, opts.node_id.asU64());
+        }
+        _ = self.textRunWords(opts);
+        self.text_runs.append(window.gpa, opts) catch {};
+        start += len;
+        if (start >= opts_in.text.len) break;
+    }
+}
+
+/// True if the nodes kept from the frame in which a widget read `updates`
+/// are still in AccessKit's tree.  They are if that frame's tree update was
+/// sent, and the one tree update sent since is this frame's.
+pub fn retainedSince(self: *const AccessKit, updates: u64) bool {
+    return self.status == .on and updates + 1 == self.updates;
 }
 
 /// AccessKit character index -> byte offset within `text`.
@@ -414,16 +719,16 @@ pub fn byteOffset(text: []const u8, character_index: usize) usize {
     return @min(byte, text.len);
 }
 
-fn runByteOffset(self: *AccessKit, run: TextRunOptions, character_index: usize) usize {
-    const ak_node = self.nodes.get(run.node_id) orelse return character_index;
-    const value = nodeValue(ak_node) orelse return character_index;
-    defer stringFree(value);
-    return byteOffset(std.mem.span(value), character_index);
-}
-
 /// Creates an empty text run
 /// make sure to set accesskit.text_run_parent before calling.
-pub fn textRunCreateEmpty(self: *AccessKit, node_id: dvui.Id, controlling_widget: dvui.Id, line: usize, r: dvui.Rect.Physical) void {
+pub fn textRunCreateEmpty(
+    self: *AccessKit,
+    node_id: dvui.Id,
+    controlling_widget: dvui.Id,
+    line: usize,
+    r: dvui.Rect.Physical,
+    origin: dvui.Point.Physical,
+) void {
     if (!dvui.accesskit_enabled) return; // Required to defeat @refAllDecls
 
     var text_info: std.MultiArrayList(AccessKit.CharPositionInfo) = .empty;
@@ -434,6 +739,7 @@ pub fn textRunCreateEmpty(self: *AccessKit, node_id: dvui.Id, controlling_widget
         .controlling_widget_id = controlling_widget,
         .line = line,
         .byte_offset = 0,
+        .origin = origin,
     }, &text_info, r);
 }
 
@@ -549,8 +855,8 @@ fn processActions(self: *AccessKit) void {
 
                 if (anchor_run) |a_run| if (focus_run) |f_run| {
                     _ = window.addEventTextSelect(.{
-                        .start = a_run.byte_offset + self.runByteOffset(a_run, anchor.character_index),
-                        .end = f_run.byte_offset + self.runByteOffset(f_run, focus.character_index),
+                        .start = a_run.byte_offset + byteOffset(a_run.text, anchor.character_index),
+                        .end = f_run.byte_offset + byteOffset(f_run.text, focus.character_index),
                         .target_id = a_run.controlling_widget_id,
                     }) catch |err| logEventAddError(@src(), err);
                 };
@@ -739,6 +1045,7 @@ pub fn frameTreeUpdate(instance: ?*anyopaque) callconv(.c) ?*TreeUpdate {
     }
     self.prev_focused_id = focused_id;
 
+    self.updates += 1;
     const result = treeUpdateWithCapacityAndFocus(self.nodes.count(), focused_id.asU64());
     treeUpdateSetTreeInfo(result, tree);
     var itr = self.nodes.iterator();

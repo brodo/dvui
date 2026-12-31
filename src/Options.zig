@@ -151,6 +151,18 @@ pub const Access = struct {
 
     /// Of a widget that holds a set of items: whether several can be selected.
     multiselectable: bool = false,
+
+    /// Of a widget whose text changes while the user does something else, as
+    /// a status or a count: how a screen reader says each change, once, as it
+    /// comes.  Null for a widget whose changes are not said.
+    live: ?Live = null,
+
+    pub const Live = enum {
+        /// The change is said once the screen reader has said what it is saying.
+        polite,
+        /// The change is said at once, cutting off what the screen reader is saying.
+        assertive,
+    };
 };
 
 pub const LabelOpts = union(enum) {
