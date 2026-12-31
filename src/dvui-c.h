@@ -18,6 +18,11 @@
 #include "stb_truetype.h"
 #endif
 
+#ifdef DVUI_USE_HARFBUZZ
+#include "hb.h"
+#include "hb-ot.h"
+#endif
+
 #ifndef DVUI_USE_LIBC
 #define STBI_NO_STDIO 1
 #define STBI_NO_STDLIB 1

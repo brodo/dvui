@@ -1513,15 +1513,11 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                             sel.start = sel.cursor;
                             self.textLayout.scroll_to_cursor = true;
                         } else if (sel.cursor > 0) {
-                            // delete character just before cursor
-                            //
-                            // A utf8 char might consist of more than one byte.
-                            // Find the beginning of the last byte by iterating over
-                            // the string backwards. The first byte of a utf8 char
-                            // does not have the pattern 10xxxxxx.
-                            var i: usize = 1;
-                            while (sel.cursor - i > 0 and self.text[sel.cursor - i] & 0xc0 == 0x80) : (i += 1) {}
-                            const at = sel.cursor - i;
+                            // delete the grapheme cluster just before cursor,
+                            // a letter with its combining marks or an emoji
+                            // of several code points as one
+                            const at = dvui.grapheme.prev(self.text[0..self.len], sel.cursor);
+                            const i = sel.cursor - at;
                             self.historyChange(at, sel.cursor, "", .caret(at), .delete_backward);
                             self.textChangedRemoved(sel.cursor - i, sel.cursor);
                             @memmove(self.text[sel.cursor - i ..][0 .. self.len - sel.cursor], self.text[sel.cursor..self.len]);
@@ -1590,11 +1586,8 @@ pub fn processEvent(self: *TextEntryWidget, e: *Event) void {
                             sel.start = sel.cursor;
                             self.textLayout.scroll_to_cursor = true;
                         } else if (sel.cursor < self.len) {
-                            // delete the character just after the cursor
-                            //
-                            // A utf8 char might consist of more than one byte.
-                            const ii = std.unicode.utf8ByteSequenceLength(self.text[sel.cursor]) catch 1;
-                            const i = @min(ii, self.len - sel.cursor);
+                            // delete the grapheme cluster just after the cursor
+                            const i = dvui.grapheme.next(self.text[0..self.len], sel.cursor) - sel.cursor;
 
                             self.historyChange(sel.cursor, sel.cursor + i, "", .caret(sel.cursor), .delete_forward);
                             self.textChangedRemoved(sel.cursor, sel.cursor + i);
@@ -3380,4 +3373,84 @@ test "keys passed are left to what holds the entry" {
     try dvui.testing.settle(Local.frame);
     try std.testing.expectEqual(2, Local.passed);
     try dvui.testing.expectFocused("entry");
+}
+
+test "a letter with its combining marks and an emoji of several code points are one step and one Backspace" {
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    const Local = struct {
+        var text: []const u8 = "";
+        var reset: ?[]const u8 = null;
+
+        fn frame() !dvui.App.Result {
+            var entry: TextEntryWidget = undefined;
+            entry.init(@src(), .{}, .{ .tag = "entry" });
+            defer entry.deinit();
+
+            if (reset) |s| {
+                entry.textSet(s, false);
+                reset = null;
+            }
+
+            entry.processEvents();
+            entry.draw();
+            text = entry.getText();
+            return .ok;
+        }
+    };
+
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.tab, .none);
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.expectFocused("entry");
+
+    const family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    const cases = [_]struct { text: []const u8, after_backspace: []const u8 }{
+        // a name with a combining diaeresis
+        .{ .text = "Zoe\u{308}", .after_backspace = "Zo" },
+        // a name with two combining marks on one letter
+        .{ .text = "Nguye\u{302}\u{303}n", .after_backspace = "Nguye\u{302}\u{303}" },
+        .{ .text = "a" ++ family, .after_backspace = "a" },
+        .{ .text = "\u{1F44D}\u{1F3FD}", .after_backspace = "" },
+    };
+    for (cases) |case| {
+        Local.reset = case.text;
+        try dvui.testing.settle(Local.frame);
+        try dvui.testing.pressKey(.backspace, .none);
+        try dvui.testing.settle(Local.frame);
+        try std.testing.expectEqualStrings(case.after_backspace, Local.text);
+    }
+
+    // one step right goes past a letter and its mark, and Delete takes the emoji whole
+    Local.reset = "e\u{301}" ++ family ++ "x";
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.home, .lcontrol);
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.right, .none);
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.writeText("|");
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("e\u{301}|" ++ family ++ "x", Local.text);
+    try dvui.testing.pressKey(.delete, .none);
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("e\u{301}|x", Local.text);
+
+    // one step left goes back over the emoji and over the letter with its mark
+    Local.reset = "e\u{301}" ++ family;
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.end, .lcontrol);
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.left, .none);
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.writeText("|");
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("e\u{301}|" ++ family, Local.text);
+    try dvui.testing.pressKey(.left, .none);
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.pressKey(.left, .none);
+    try dvui.testing.settle(Local.frame);
+    try dvui.testing.writeText("<");
+    try dvui.testing.settle(Local.frame);
+    try std.testing.expectEqualStrings("<e\u{301}|" ++ family, Local.text);
 }

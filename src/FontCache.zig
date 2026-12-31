@@ -170,6 +170,11 @@ pub fn reset(self: *Cache, gpa: std.mem.Allocator, backend: Backend) void {
         var fce = kv.value;
         fce.deinit(gpa, backend);
     }
+    if (dvui.useHarfBuzz) {
+        // the map's own iterator, which leaves the entries' used flags alone
+        var live = self.cache.map.iterator();
+        while (live.next()) |e| e.value_ptr.inner.resetShaped(gpa);
+    }
 }
 
 pub fn findSource(self: *Cache, font: Font) struct { ?Source, ?Source } {
@@ -244,11 +249,73 @@ const FaceHandle = if (impl == .FreeType) c.FT_Face else c.stbtt_fontinfo;
 const Fallback = struct {
     face: FaceHandle,
     /// The source's bytes and face, which tell it apart.
-    bytes: [*]const u8,
+    bytes: []const u8,
     index: u32,
     /// stb_truetype: font units to pixels.  FreeType: 1.
     scale: f32,
     embolden: bool,
+};
+
+/// A face of an entry as HarfBuzz shapes with it, at the entry's size.  It
+/// is allocated on its own, so that HarfBuzz's callbacks can point to it.
+const HbFont = struct {
+    font: *c.hb_font_t,
+    /// The entry and allocator the advances are read through while it
+    /// shapes, set before each shaping.
+    entry: *Entry,
+    gpa: std.mem.Allocator,
+    face: u8,
+    /// True if the face has no OpenType substitutions nor positionings, so
+    /// that a text of ASCII is drawn the same unshaped.
+    simple: bool,
+};
+
+/// The functions HarfBuzz's fonts read the advances of glyphs through, the
+/// same FreeType gives `Entry.generate`, made the first time they are needed.
+var hb_funcs: if (dvui.useHarfBuzz) ?*c.hb_font_funcs_t else void = if (dvui.useHarfBuzz) null else {};
+
+fn hbAdvance(
+    font: ?*c.hb_font_t,
+    font_data: ?*anyopaque,
+    glyph: c.hb_codepoint_t,
+    user_data: ?*anyopaque,
+) callconv(.c) c.hb_position_t {
+    _ = user_data;
+    const hf: *HbFont = @ptrCast(@alignCast(font_data.?));
+    const gi = hf.entry.glyphOf(hf.gpa, hf.face, glyph) catch
+        return c.hb_font_get_glyph_h_advance(c.hb_font_get_parent(font), glyph);
+    return @intFromFloat(@round(gi.advance * 64));
+}
+
+/// What a segment of a line was shaped into, kept by `Entry.shape`.
+pub const Shaped = struct {
+    /// One for each grapheme cluster of the segment, in order.
+    pieces: []ShapedPiece,
+    glyphs: []ShapedGlyph,
+
+    fn deinit(self: Shaped, gpa: std.mem.Allocator) void {
+        gpa.free(self.pieces);
+        gpa.free(self.glyphs);
+    }
+};
+
+pub const ShapedPiece = struct {
+    /// The byte offset in the segment where the cluster ends.
+    end: u32,
+    /// How far it moves the pen.  A glyph HarfBuzz made of several clusters,
+    /// as a ligature, moves it by an even part for each.
+    advance: f32,
+    /// Its glyphs in `Shaped.glyphs`.
+    glyph_start: u32,
+    glyph_end: u32,
+};
+
+pub const ShapedGlyph = struct {
+    /// The key of its `GlyphInfo` in `Entry.glyph_info`.
+    key: u32,
+    /// From the pen where its piece starts, right and down, in pixels.
+    x: f32,
+    y: f32,
 };
 
 /// A face of an entry, its own or a fallback's.
@@ -271,7 +338,7 @@ pub const Entry = struct {
     embolden: bool = false, // true if this entry is synthetically bolded
 
     /// The source's bytes and face, which tell its own face from a fallback's.
-    bytes: [*]const u8 = undefined,
+    bytes: []const u8 = &.{},
     index: u32 = 0,
     /// The weight and style asked, in which fallbacks are looked for.
     weight: Font.Weight = .normal,
@@ -281,6 +348,14 @@ pub const Entry = struct {
     /// The faces of other fonts its glyphs were drawn from, opened as they
     /// were needed; a glyph's `face` is one more than its index here.
     fallbacks: std.ArrayList(Fallback) = .empty,
+
+    /// HarfBuzz's font of each face it shaped with, by the face's number in
+    /// `GlyphInfo.face`, null for one not shaped with yet.
+    hb_fonts: if (dvui.useHarfBuzz) std.ArrayList(?*HbFont) else void = if (dvui.useHarfBuzz) .empty else {},
+    /// What each segment was shaped into, by `shapeKey`.  A segment not used
+    /// in a frame is dropped at its end, by `Cache.reset`.
+    shaped: if (dvui.useHarfBuzz) dvui.TrackingAutoHashMap(u64, Shaped, .get_and_put, void) else void =
+        if (dvui.useHarfBuzz) .empty else {},
 
     const ascii_size = 127;
     const ascii_start = 32;
@@ -417,7 +492,7 @@ pub const Entry = struct {
             break :blk entry;
         };
 
-        self.bytes = source.bytes.ptr;
+        self.bytes = source.bytes;
         self.index = source.index;
         self.weight = font.weight;
         self.style = font.style;
@@ -446,7 +521,24 @@ pub const Entry = struct {
         if (self.texture_atlas_cache) |tex| backend.textureDestroy(tex);
     }
 
+    /// Drop what was shaped and not used since the last call.
+    pub fn resetShaped(self: *Entry, gpa: std.mem.Allocator) void {
+        if (!dvui.useHarfBuzz) return;
+        var it = self.shaped.iterator();
+        while (it.next_resetting()) |kv| kv.value.deinit(gpa);
+    }
+
     fn closeFallbacks(self: *Entry, gpa: std.mem.Allocator) void {
+        if (dvui.useHarfBuzz) {
+            var it = self.shaped.iterator();
+            while (it.next()) |e| e.value_ptr.deinit(gpa);
+            self.shaped.deinit(gpa);
+            for (self.hb_fonts.items) |maybe| if (maybe) |hf| {
+                c.hb_font_destroy(hf.font);
+                gpa.destroy(hf);
+            };
+            self.hb_fonts.deinit(gpa);
+        }
         if (impl == .FreeType) {
             for (self.fallbacks.items) |f| _ = c.FT_Done_Face(f.face);
         }
@@ -566,9 +658,9 @@ pub const Entry = struct {
     /// first time; null for the entry's own source and for one that can't be
     /// opened.
     fn fallbackFace(self: *Entry, gpa: std.mem.Allocator, source: Source) std.mem.Allocator.Error!?u8 {
-        if (source.bytes.ptr == self.bytes and source.index == self.index) return null;
+        if (source.bytes.ptr == self.bytes.ptr and source.index == self.index) return null;
         for (self.fallbacks.items, 1..) |f, i| {
-            if (f.bytes == source.bytes.ptr and f.index == source.index) return @intCast(i);
+            if (f.bytes.ptr == source.bytes.ptr and f.index == source.index) return @intCast(i);
         }
         if (self.fallbacks.items.len >= max_fallbacks) return null;
         try self.fallbacks.ensureUnusedCapacity(gpa, 1);
@@ -576,7 +668,7 @@ pub const Entry = struct {
         const embolden = self.weight == .bold and source.weight != .bold;
         var fallback: Fallback = .{
             .face = undefined,
-            .bytes = source.bytes.ptr,
+            .bytes = source.bytes,
             .index = source.index,
             .scale = 1.0,
             .embolden = embolden,
@@ -938,64 +1030,32 @@ pub const Entry = struct {
         var ei: usize = 0;
         var nearest_break: bool = false;
 
-        const kerning: bool = opts.kerning orelse true;
-        var last_codepoint: u32 = 0;
-        var next_kern_idx: u32 = 0;
-        var next_kern_byte: u32 = 0;
-        if (opts.kern_in) |ki| {
-            next_kern_byte = ki[next_kern_idx];
-            next_kern_idx += 1;
-        }
-
-        var i: usize = 0;
-        while (i < text.len) {
-            const cplen = std.unicode.utf8ByteSequenceLength(text[i]) catch unreachable;
-            const codepoint = std.unicode.utf8Decode(text[i..][0..cplen]) catch unreachable;
-
-            if (codepoint == '\n') {
+        var it = self.pieces(gpa, text, .{
+            .kerning = opts.kerning orelse true,
+            .kern_in = opts.kern_in,
+            .kern_out = opts.kern_out,
+        });
+        while (true) {
+            if (it.pos < text.len and text[it.pos] == '\n') {
                 // newlines always terminate, and don't use any space
                 ei += 1;
                 break;
             }
+            const piece = (try it.next()) orelse break;
+            x += if (snap) @round(piece.kern) else piece.kern;
 
-            const gi = try self.glyphInfoGetOrReplacement(gpa, codepoint);
-
-            if (kerning and last_codepoint != 0 and i >= next_kern_byte) {
-                const kk = self.kern(last_codepoint, codepoint);
-                x += if (snap) @round(kk) else kk;
-
-                if (opts.kern_in) |ki| {
-                    if (next_kern_idx < ki.len) {
-                        next_kern_byte = ki[next_kern_idx];
-                        next_kern_idx += 1;
-                    }
-                }
-
-                if (kk != 0) {
-                    if (opts.kern_out) |ko| {
-                        // fill in first 0
-                        for (ko) |*k| {
-                            if (k.* == 0) {
-                                k.* = @intCast(i);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            i += cplen;
-            last_codepoint = codepoint;
-
-            const raw_adv = if (i == text.len - 1) gi.advance else gi.advance + letter_spacing * self.em_height;
+            const spacing = letter_spacing * self.em_height;
+            const raw_adv = if (piece.end == text.len - 1) piece.advance else piece.advance + spacing;
             const adv = if (snap) @round(raw_adv) else raw_adv;
 
-            minx = @min(minx, x + gi.leftBearing);
-            maxx = @max(maxx, x + gi.leftBearing + gi.w);
+            for (piece.glyphs) |g| {
+                const gx = if (snap) @round(x + g.x) else x + g.x;
+                minx = @min(minx, gx + g.gi.leftBearing);
+                maxx = @max(maxx, gx + g.gi.leftBearing + g.gi.w);
+                miny = @min(miny, self.ascent - g.gi.topBearing + g.y);
+                maxy = @max(maxy, self.ascent - g.gi.topBearing + g.gi.h + g.y);
+            }
             maxx = @max(maxx, x + adv);
-
-            miny = @min(miny, self.ascent - gi.topBearing);
-            maxy = @max(maxy, self.ascent - gi.topBearing + gi.h);
 
             if ((maxx - minx) > mwidth) {
                 switch (opts.end_metric) {
@@ -1011,8 +1071,8 @@ pub const Entry = struct {
                 }
             }
 
-            // record that we processed this codepoint
-            ei += cplen;
+            // record that we processed this cluster
+            ei += piece.end - piece.start;
 
             // update space taken by glyph
             tw = maxx - minx;
@@ -1032,7 +1092,7 @@ pub const Entry = struct {
             // fill in first 0
             for (ko) |*k| {
                 if (k.* == 0) {
-                    k.* = @intCast(i);
+                    k.* = @intCast(it.pos);
                     break;
                 }
             }
@@ -1041,4 +1101,475 @@ pub const Entry = struct {
         //std.debug.print("textSizeRaw size {d} for \"{s}\" {d}x{d} {d}\n", .{ self.size, text, tw, th, ei });
         return Size{ .w = tw, .h = th };
     }
+
+    /// Returns the key in `glyph_info` of glyph `glyph` of face `face`, which
+    /// is apart from the code points' keys.
+    fn indexKey(face: u8, glyph: u32) u32 {
+        return 0x8000_0000 | @as(u32, face) << 16 | (glyph & 0xffff);
+    }
+
+    /// Returns glyph `glyph` of face `face`, generated the first time.
+    pub fn glyphOf(
+        self: *Entry,
+        gpa: std.mem.Allocator,
+        face: u8,
+        glyph: u32,
+    ) (std.mem.Allocator.Error || Error)!GlyphInfo {
+        const key = indexKey(face, glyph);
+        if (self.glyph_info.get(key)) |gi| return gi;
+        try self.glyph_info.ensureUnusedCapacity(gpa, 1);
+        const gi = try self.generate(face, glyph);
+        // new glyph, need to regen texture atlas on next render
+        self.invalidateTextureAtlas();
+        self.glyph_info.putAssumeCapacity(key, gi);
+        return gi;
+    }
+
+    /// Returns the glyph of key `key` of `glyph_info`, a code point's or a
+    /// glyph's of a face, and nothing where it can't be read.
+    fn glyphByKey(self: *Entry, gpa: std.mem.Allocator, key: u32) std.mem.Allocator.Error!GlyphInfo {
+        if (key & 0x8000_0000 == 0) return self.glyphInfoGetOrReplacement(gpa, key);
+        return self.glyphOf(gpa, @intCast((key >> 16) & 0xff), key & 0xffff) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            Error.FontError => .{
+                .advance = 0,
+                .leftBearing = 0,
+                .topBearing = 0,
+                .w = 0,
+                .h = 0,
+                .uv = .{ 0, 0 },
+                .glyph = no_glyph,
+            },
+        };
+    }
+
+    fn hbFuncs() *c.hb_font_funcs_t {
+        if (hb_funcs) |f| return f;
+        const f = c.hb_font_funcs_create().?;
+        c.hb_font_funcs_set_glyph_h_advance_func(f, hbAdvance, null, null);
+        c.hb_font_funcs_make_immutable(f);
+        hb_funcs = f;
+        return f;
+    }
+
+    /// Returns HarfBuzz's font of face `face`, made the first time: one that
+    /// reads the face's tables from its bytes and the advances of its glyphs
+    /// from FreeType, as they are drawn.
+    fn hbFont(self: *Entry, gpa: std.mem.Allocator, face: u8) std.mem.Allocator.Error!*HbFont {
+        while (self.hb_fonts.items.len <= face) try self.hb_fonts.append(gpa, null);
+        if (self.hb_fonts.items[face]) |hf| {
+            hf.entry = self;
+            hf.gpa = gpa;
+            return hf;
+        }
+        const hf = try gpa.create(HbFont);
+        errdefer gpa.destroy(hf);
+
+        const bytes, const index = if (face == 0)
+            .{ self.bytes, self.index }
+        else
+            .{ self.fallbacks.items[face - 1].bytes, self.fallbacks.items[face - 1].index };
+        const blob = c.hb_blob_create(bytes.ptr, @intCast(bytes.len), c.HB_MEMORY_MODE_READONLY, null, null);
+        defer c.hb_blob_destroy(blob);
+        const hb_face = c.hb_face_create(blob, index & 0xffff);
+        defer c.hb_face_destroy(hb_face);
+        const parent = c.hb_font_create(hb_face);
+        defer c.hb_font_destroy(parent);
+        // the faces are sized to whole pixels per em, and the positions are in 64ths of a pixel
+        const px: c_int = @intFromFloat(@max(1, @round(self.em_px)));
+        c.hb_font_set_scale(parent, px * 64, px * 64);
+        c.hb_font_set_ppem(parent, @intCast(px), @intCast(px));
+        if (index >> 16 != 0) c.hb_font_set_var_named_instance(parent, (index >> 16) - 1);
+
+        hf.* = .{
+            .font = c.hb_font_create_sub_font(parent).?,
+            .entry = self,
+            .gpa = gpa,
+            .face = face,
+            .simple = c.hb_ot_layout_has_substitution(hb_face) == 0 and c.hb_ot_layout_has_positioning(hb_face) == 0,
+        };
+        c.hb_font_set_funcs(hf.font, hbFuncs(), hf, null);
+        self.hb_fonts.items[face] = hf;
+        return hf;
+    }
+
+    /// The longest segment shaped as one, in bytes, past which it is cut at
+    /// the end of a grapheme cluster.
+    const max_segment = 128;
+
+    fn isControlByte(b: u8) bool {
+        return b < 0x20 or b == 0x7f;
+    }
+
+    /// Returns the length of the segment `text` starts with, which is shaped
+    /// on its own and kept: a control character alone, else a word with the
+    /// spaces after it, cut before a control character and after
+    /// `max_segment` bytes.  `text` is not empty.
+    fn segmentLen(text: []const u8) usize {
+        if (isControlByte(text[0])) return 1;
+        var i: usize = 0;
+        while (i < text.len and !isControlByte(text[i])) {
+            const space = text[i] == ' ';
+            i = dvui.grapheme.next(text, i);
+            if (space and (i >= text.len or text[i] != ' ')) break;
+            if (i >= max_segment) break;
+        }
+        return i;
+    }
+
+    /// True if `segment` is drawn the same unshaped: a control character, or
+    /// printable ASCII in a face with no OpenType substitutions nor
+    /// positionings, which is kerned by its table of kerning, as HarfBuzz
+    /// kerns it.
+    fn drawnUnshaped(self: *Entry, gpa: std.mem.Allocator, segment: []const u8) std.mem.Allocator.Error!bool {
+        if (isControlByte(segment[0])) return true;
+        for (segment) |b| if (b > 0x7e) return false;
+        return (try self.hbFont(gpa, 0)).simple;
+    }
+
+    fn shapeKey(segment: []const u8, kerning: bool) u64 {
+        var h = dvui.Hasher.init(@intFromBool(kerning));
+        h.update(segment);
+        return h.final();
+    }
+
+    /// Returns what `segment` is drawn as, shaped by HarfBuzz the first time
+    /// it is asked and kept while it is asked in each frame.
+    fn shape(self: *Entry, gpa: std.mem.Allocator, segment: []const u8, kerning: bool) std.mem.Allocator.Error!Shaped {
+        const key = shapeKey(segment, kerning);
+        if (self.shaped.get(key)) |s| return s;
+        const s = try self.shapeNew(gpa, segment, kerning);
+        errdefer s.deinit(gpa);
+        try self.shaped.put(gpa, key, s);
+        return s;
+    }
+
+    /// Shapes `segment`.  Each grapheme cluster is drawn from the face of its
+    /// first code point, and the clusters of one face are shaped as one run.
+    /// A cluster no face has a glyph for, a control character, and one a
+    /// glyph HarfBuzz gives for is missing from its face, are drawn unshaped,
+    /// each code point with its own glyph, as a font lacking it is.
+    fn shapeNew(
+        self: *Entry,
+        gpa: std.mem.Allocator,
+        segment: []const u8,
+        kerning: bool,
+    ) std.mem.Allocator.Error!Shaped {
+        var out: ShapedLists = .{};
+        errdefer out.deinit(gpa);
+        var at: usize = 0;
+        while (at < segment.len) {
+            const first_end = dvui.grapheme.next(segment, at);
+            const face = try self.clusterFace(gpa, segment[at..first_end]);
+            var run_end = first_end;
+            while (run_end < segment.len) {
+                const e = dvui.grapheme.next(segment, run_end);
+                if (try self.clusterFace(gpa, segment[run_end..e]) != face) break;
+                run_end = e;
+            }
+            if (face) |f| {
+                try self.shapeRun(gpa, segment, at, run_end, f, kerning, &out);
+            } else {
+                try self.unshaped(gpa, segment, at, run_end, &out);
+            }
+            at = run_end;
+        }
+        const piece_list = try out.pieces.toOwnedSlice(gpa);
+        errdefer gpa.free(piece_list);
+        return .{ .pieces = piece_list, .glyphs = try out.glyphs.toOwnedSlice(gpa) };
+    }
+
+    const ShapedLists = struct {
+        pieces: std.ArrayList(ShapedPiece) = .empty,
+        glyphs: std.ArrayList(ShapedGlyph) = .empty,
+
+        fn deinit(self: *ShapedLists, gpa: std.mem.Allocator) void {
+            self.pieces.deinit(gpa);
+            self.glyphs.deinit(gpa);
+        }
+    };
+
+    /// Returns the face grapheme cluster `cluster` is shaped with, that of its
+    /// first code point, or null where it is drawn unshaped.
+    fn clusterFace(self: *Entry, gpa: std.mem.Allocator, cluster: []const u8) std.mem.Allocator.Error!?u8 {
+        const len = std.unicode.utf8ByteSequenceLength(cluster[0]) catch return null;
+        if (len > cluster.len) return null;
+        const cp = std.unicode.utf8Decode(cluster[0..len]) catch return null;
+        if (isControl(cp)) return null;
+        const gi = try self.glyphInfoGetOrReplacement(gpa, cp);
+        if (gi.glyph == no_glyph or gi.glyph == 0) return null;
+        // a code point no face has is drawn with the replacement character
+        if (glyphIndex(self.faceRef(gi.face).face, cp) != gi.glyph) return null;
+        return gi.face;
+    }
+
+    /// Adds the grapheme clusters of `segment[start..end]`, each code point
+    /// drawn with its own glyph, one after the other.
+    fn unshaped(
+        self: *Entry,
+        gpa: std.mem.Allocator,
+        segment: []const u8,
+        start: usize,
+        end: usize,
+        out: *ShapedLists,
+    ) std.mem.Allocator.Error!void {
+        var at = start;
+        while (at < end) {
+            const cluster_end = @min(end, dvui.grapheme.next(segment, at));
+            const glyph_start = out.glyphs.items.len;
+            var x: f32 = 0;
+            var utf8it = std.unicode.Utf8View.initUnchecked(segment[at..cluster_end]).iterator();
+            while (utf8it.nextCodepoint()) |cp| {
+                const gi = try self.glyphInfoGetOrReplacement(gpa, cp);
+                try out.glyphs.append(gpa, .{ .key = cp, .x = x, .y = 0 });
+                x += gi.advance;
+            }
+            try out.pieces.append(gpa, .{
+                .end = @intCast(cluster_end),
+                .advance = x,
+                .glyph_start = @intCast(glyph_start),
+                .glyph_end = @intCast(out.glyphs.items.len),
+            });
+            at = cluster_end;
+        }
+    }
+
+    /// Adds the grapheme clusters of `segment[start..end]` shaped by HarfBuzz
+    /// in face `face`, with the rest of the segment around them as context.
+    /// A glyph is put in the first cluster of those HarfBuzz made it of, and
+    /// each of them moves the pen by an even part of their advance.
+    fn shapeRun(
+        self: *Entry,
+        gpa: std.mem.Allocator,
+        segment: []const u8,
+        start: usize,
+        end: usize,
+        face: u8,
+        kerning: bool,
+        out: *ShapedLists,
+    ) std.mem.Allocator.Error!void {
+        const hf = try self.hbFont(gpa, face);
+        const buf = c.hb_buffer_create();
+        defer c.hb_buffer_destroy(buf);
+        c.hb_buffer_add_utf8(buf, segment.ptr, @intCast(segment.len), @intCast(start), @intCast(end - start));
+        c.hb_buffer_guess_segment_properties(buf);
+        // text is laid out from left to right only
+        c.hb_buffer_set_direction(buf, c.HB_DIRECTION_LTR);
+        const no_kerning: c.hb_feature_t = .{
+            .tag = 'k' << 24 | 'e' << 16 | 'r' << 8 | 'n',
+            .value = 0,
+            .start = 0,
+            .end = std.math.maxInt(c_uint),
+        };
+        c.hb_shape(hf.font, buf, if (kerning) null else &no_kerning, if (kerning) 0 else 1);
+        if (c.hb_buffer_allocation_successful(buf) == 0) return error.OutOfMemory;
+
+        var n: c_uint = 0;
+        const infos_ptr = c.hb_buffer_get_glyph_infos(buf, &n);
+        const positions_ptr = c.hb_buffer_get_glyph_positions(buf, null);
+        const infos: []const c.hb_glyph_info_t = if (n == 0) &.{} else infos_ptr[0..n];
+        const positions: []const c.hb_glyph_position_t = if (n == 0) &.{} else positions_ptr[0..n];
+
+        var g: usize = 0;
+        var at = start;
+        while (at < end) {
+            // the clusters of HarfBuzz and the grapheme clusters joined, so
+            // that each holds the glyphs of whole clusters of both
+            var unit_end = dvui.grapheme.next(segment, at);
+            var k = g;
+            while (true) {
+                while (k < infos.len and infos[k].cluster < unit_end) k += 1;
+                const next_cluster: usize = if (k < infos.len) infos[k].cluster else end;
+                if (next_cluster <= unit_end or unit_end >= end) break;
+                unit_end = @min(end, dvui.grapheme.boundaryAtOrAfter(segment, unit_end, next_cluster));
+            }
+            const glyphs = infos[g..k];
+
+            var missing = false;
+            for (glyphs) |info| missing = missing or info.codepoint == 0;
+            if (missing) {
+                try self.unshaped(gpa, segment, at, unit_end, out);
+            } else {
+                const glyph_start = out.glyphs.items.len;
+                var pen: f32 = 0;
+                for (glyphs, positions[g..k]) |info, pos| {
+                    try out.glyphs.append(gpa, .{
+                        .key = indexKey(face, info.codepoint),
+                        .x = pen + @as(f32, @floatFromInt(pos.x_offset)) / 64,
+                        .y = -@as(f32, @floatFromInt(pos.y_offset)) / 64,
+                    });
+                    pen += @as(f32, @floatFromInt(pos.x_advance)) / 64;
+                }
+                const clusters = dvui.grapheme.count(segment[at..unit_end]);
+                var c_at = at;
+                for (0..clusters) |i| {
+                    c_at = dvui.grapheme.next(segment[0..unit_end], c_at);
+                    try out.pieces.append(gpa, .{
+                        .end = @intCast(c_at),
+                        .advance = pen / @as(f32, @floatFromInt(clusters)),
+                        .glyph_start = @intCast(if (i == 0) glyph_start else out.glyphs.items.len),
+                        .glyph_end = @intCast(out.glyphs.items.len),
+                    });
+                }
+            }
+            g = k;
+            at = unit_end;
+        }
+    }
+
+    /// A grapheme cluster of a line as it is drawn.
+    pub const Piece = struct {
+        /// Its bytes in the line.
+        start: usize,
+        end: usize,
+        /// The kerning added to the pen before it.
+        kern: f32,
+        /// How far it moves the pen, the kerning before it left out.
+        advance: f32,
+        /// Its glyphs, placed from the pen where it starts.
+        glyphs: []const Placed,
+    };
+
+    pub const Placed = struct {
+        gi: GlyphInfo,
+        /// Right and down from the pen where its piece starts, in pixels.
+        x: f32,
+        y: f32,
+    };
+
+    pub const PiecesOptions = struct {
+        kerning: bool = true,
+        /// True to draw '\n' and '\r' as half a space, as `dvui.renderText` does.
+        halfspace: bool = false,
+        /// The byte offsets kerning is applied at, as `Font.TextSizeOptions` has them.
+        kern_in: ?[]u32 = null,
+        kern_out: ?[]u32 = null,
+    };
+
+    /// Returns an iterator over the grapheme clusters of `text` as they are
+    /// drawn.  With HarfBuzz, `text` is cut into segments that are shaped
+    /// and kept, else each code point is drawn with its own glyph, kerned
+    /// with the one before it.
+    pub fn pieces(self: *Entry, gpa: std.mem.Allocator, text: []const u8, opts: PiecesOptions) Pieces {
+        var it: Pieces = .{ .entry = self, .gpa = gpa, .text = text, .opts = opts };
+        if (opts.kern_in) |ki| {
+            it.next_kern_byte = ki[0];
+            it.next_kern_idx = 1;
+        }
+        return it;
+    }
+
+    pub const Pieces = struct {
+        entry: *Entry,
+        gpa: std.mem.Allocator,
+        text: []const u8,
+        opts: PiecesOptions,
+        /// The byte offset where the next piece starts.
+        pos: usize = 0,
+        last_codepoint: u32 = 0,
+        next_kern_idx: usize = 0,
+        next_kern_byte: usize = 0,
+        /// The segment being read, shaped, which starts at `seg_start`, and
+        /// the index of its next piece.
+        seg: ?Shaped = null,
+        seg_start: usize = 0,
+        seg_piece: usize = 0,
+        /// The end of the segment being read unshaped.
+        direct_end: usize = 0,
+        buf: [max_glyphs]Placed = undefined,
+
+        /// The most glyphs of a piece that are drawn.
+        const max_glyphs = 32;
+
+        /// Returns the next piece, or null at the end of the text.  Its
+        /// glyphs are valid until the next call.
+        pub fn next(it: *Pieces) std.mem.Allocator.Error!?Piece {
+            if (it.pos >= it.text.len) return null;
+            if (dvui.useHarfBuzz) {
+                if (it.seg) |seg| {
+                    if (it.seg_piece < seg.pieces.len) return try it.shapedPiece(seg);
+                    it.seg = null;
+                }
+                if (it.pos >= it.direct_end) {
+                    const segment = it.text[it.pos..][0..segmentLen(it.text[it.pos..])];
+                    if (try it.entry.drawnUnshaped(it.gpa, segment)) {
+                        it.direct_end = it.pos + segment.len;
+                    } else {
+                        it.seg = try it.entry.shape(it.gpa, segment, it.opts.kerning);
+                        it.seg_start = it.pos;
+                        it.seg_piece = 0;
+                        // no kerning between a shaped segment and the next
+                        it.last_codepoint = 0;
+                        return try it.shapedPiece(it.seg.?);
+                    }
+                }
+            }
+            return try it.directPiece();
+        }
+
+        fn shapedPiece(it: *Pieces, seg: Shaped) std.mem.Allocator.Error!Piece {
+            const sp = seg.pieces[it.seg_piece];
+            it.seg_piece += 1;
+            const start = it.pos;
+            it.pos = it.seg_start + sp.end;
+            var n: usize = 0;
+            for (seg.glyphs[sp.glyph_start..sp.glyph_end]) |g| {
+                if (n == max_glyphs) break;
+                it.buf[n] = .{ .gi = try it.entry.glyphByKey(it.gpa, g.key), .x = g.x, .y = g.y };
+                n += 1;
+            }
+            return .{ .start = start, .end = it.pos, .kern = 0, .advance = sp.advance, .glyphs = it.buf[0..n] };
+        }
+
+        /// Returns the grapheme cluster at `pos`, each code point drawn with
+        /// its own glyph, or the control character there alone.
+        fn directPiece(it: *Pieces) std.mem.Allocator.Error!Piece {
+            const text = it.text;
+            const start = it.pos;
+            const end = if (isControlByte(text[start])) start + 1 else dvui.grapheme.next(text, start);
+            var kern_before: f32 = 0;
+            var x: f32 = 0;
+            var n: usize = 0;
+            var i = start;
+            while (i < end) {
+                const cplen = std.unicode.utf8ByteSequenceLength(text[i]) catch unreachable;
+                const codepoint = std.unicode.utf8Decode(text[i..][0..cplen]) catch unreachable;
+
+                // see `dvui.renderText`
+                const halfspace = it.opts.halfspace and (codepoint == '\n' or codepoint == '\r');
+                var gi = try it.entry.glyphInfoGetOrReplacement(it.gpa, if (halfspace) ' ' else codepoint);
+                if (halfspace) gi.advance = @round(gi.advance * 0.5);
+
+                if (it.opts.kerning and it.last_codepoint != 0 and i >= it.next_kern_byte) {
+                    const kk = it.entry.kern(it.last_codepoint, codepoint);
+                    if (i == start) kern_before = kk else x += kk;
+                    if (it.opts.kern_in) |ki| {
+                        if (it.next_kern_idx < ki.len) {
+                            it.next_kern_byte = ki[it.next_kern_idx];
+                            it.next_kern_idx += 1;
+                        }
+                    }
+                    if (kk != 0) if (it.opts.kern_out) |ko| {
+                        // fill in first 0
+                        for (ko) |*k| {
+                            if (k.* == 0) {
+                                k.* = @intCast(i);
+                                break;
+                            }
+                        }
+                    };
+                }
+
+                if (n < max_glyphs) {
+                    it.buf[n] = .{ .gi = gi, .x = x, .y = 0 };
+                    n += 1;
+                }
+                x += gi.advance;
+                it.last_codepoint = codepoint;
+                i += cplen;
+            }
+            it.pos = end;
+            return .{ .start = start, .end = end, .kern = kern_before, .advance = x, .glyphs = it.buf[0..n] };
+        }
+    };
 };

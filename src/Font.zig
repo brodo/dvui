@@ -517,6 +517,96 @@ test {
     @import("std").testing.refAllDecls(@This());
 }
 
+const ShapeTest = struct {
+    const font: Font = .{ .family = array("Vera"), .size = 20 };
+    var checked = false;
+
+    /// Returns the width of ASCII `text` as it was measured before text was
+    /// shaped: each code point with its own glyph, kerned by the font's
+    /// table, in the font's pixels, which are snapped if `snap` is true.
+    fn unshapedWidth(fce: *Cache.Entry, text: []const u8, snap: bool) !f32 {
+        const gpa = dvui.currentWindow().gpa;
+        var x: f32 = 0;
+        var minx: f32 = 0;
+        var maxx: f32 = 0;
+        var last: u32 = 0;
+        for (text) |b| {
+            if (last != 0) {
+                const kk = fce.kern(last, b);
+                x += if (snap) @round(kk) else kk;
+            }
+            const gi = try fce.glyphInfoGet(gpa, b);
+            const adv = if (snap) @round(gi.advance) else gi.advance;
+            minx = @min(minx, x + gi.leftBearing);
+            maxx = @max(maxx, x + gi.leftBearing + gi.w);
+            maxx = @max(maxx, x + adv);
+            x += adv;
+            last = b;
+        }
+        return maxx - minx;
+    }
+
+    fn frame() !dvui.App.Result {
+        if (!checked) {
+            checked = true;
+            const t = std.testing;
+            // ASCII is measured as before, glyph by glyph with the font's kerning
+            const ss = dvui.parentGet().screenRectScale(Rect{}).s;
+            const snap = dvui.snapToPixels();
+            // the entry `textSizeEx` measures with, and how it scales from its pixels
+            const sized = try dvui.fontCacheGet(font.withSize(font.size * ss));
+            const fraction = if (snap) 1 / ss else font.size / sized.em_height;
+            for ([_][]const u8{ "Hello", "AVATAR To", "Wavy" }) |text| {
+                const expected = try unshapedWidth(sized, text, snap) * fraction;
+                try t.expectApproxEqAbs(expected, font.textSize(text).w, 0.001);
+            }
+
+            // a measure never ends inside a grapheme cluster
+            const zoe = "Zoe\u{308}";
+            const before = font.textSize("Zo").w;
+            const whole = font.textSize(zoe).w;
+            var w = before;
+            while (w <= whole + 1) : (w += 0.25) {
+                for ([_]EndMetric{ .before, .nearest }) |metric| {
+                    var end: usize = undefined;
+                    _ = font.textSizeEx(zoe, .{ .max_width = w, .end_idx = &end, .end_metric = metric });
+                    try t.expect(end == 0 or end == 1 or end == 2 or end == zoe.len);
+                }
+            }
+
+            if (dvui.useHarfBuzz) {
+                // HarfBuzz composes e and a combining acute accent into the
+                // é the font has, so it measures as é
+                try t.expectEqual(font.textSize("\u{e9}").w, font.textSize("e\u{301}").w);
+                // a shaped run measures what it draws, its pieces' advances
+                const text = "Zoe\u{308} na\u{ef}ve";
+                var it = sized.pieces(dvui.currentWindow().gpa, text, .{});
+                var x: f32 = 0;
+                var n: usize = 0;
+                while (try it.next()) |piece| : (n += 1) {
+                    x += if (snap) @round(piece.kern) + @round(piece.advance) else piece.kern + piece.advance;
+                }
+                try t.expectEqual(9, n);
+                try t.expectApproxEqAbs(x * fraction, font.textSize(text).w, 2);
+            }
+        }
+
+        var box = dvui.box(@src(), .{ .dir = .vertical }, .{ .expand = .both, .background = true, .style = .window });
+        defer box.deinit();
+        dvui.labelNoFmt(@src(), "Zoe\u{308} e\u{301} AVATAR", .{}, .{ .font = font });
+        return .ok;
+    }
+};
+
+test "text is shaped, measured by grapheme clusters, and ASCII as before" {
+    var t = try dvui.testing.init(.{ .window_size = .{ .w = 400, .h = 120 } });
+    defer t.deinit();
+    ShapeTest.checked = false;
+
+    try dvui.testing.settle(ShapeTest.frame);
+    try std.testing.expect(ShapeTest.checked);
+}
+
 const FallbackTest = struct {
     const latin = "FallbackTestLatin";
     const korean = "FallbackTestKorean";
