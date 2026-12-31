@@ -174,6 +174,22 @@ pub fn layoutText() void {
 
         tl.format("This line uses zig format strings: {d}\n\n", .{12345}, .{});
 
+        // a box is one character of the text, which the program draws
+        tl.addText("A box flows with the words, as this button ", .{});
+        const chip_size = dvui.Font.theme(.body).textSize("chip").pad(.{ .x = 6, .w = 6 });
+        if (tl.addBox(.{ .text = "[chip]", .size = chip_size })) |box| {
+            if (dvui.button(@src(), "chip", .{}, .{ .rect = box.rect, .margin = .{}, .padding = .{ .x = 6, .w = 6 } })) {
+                dvui.dialog(@src(), .{}, .{ .modal = false, .title = "Chip", .message = "You clicked the chip" });
+            }
+        }
+        tl.addText(" does, and a box as wide as the line is a block:", .{});
+        if (tl.addBox(.{ .text = "[block]\n", .size = .{ .w = 100, .h = 30 }, .block = true })) |box| {
+            var block = dvui.box(@src(), .{}, .{ .rect = box.rect, .background = true, .style = .highlight });
+            dvui.label(@src(), "a block", .{}, .{ .gravity_x = 0.5, .gravity_y = 0.5 });
+            block.deinit();
+        }
+        tl.addText("Select across both and copy: each copies its text.\n\n", .{});
+
         const bold_font = dvui.Font.theme(.body).withWeight(.bold);
         if (bold_font.findSource()) |s| {
             tl.format("Bold (font \"{s}\")\n", .{s.name(dvui.currentWindow().arena())}, .{ .font = bold_font.larger(2) });
