@@ -330,6 +330,19 @@ pub fn preferredColorScheme(self: Backend) ?dvui.enums.ColorScheme {
     return self.impl.preferredColorScheme();
 }
 
+/// Returns the system's accent color, contrast and text scale as the backend
+/// last read them, or the defaults of `dvui.SystemAppearance` on a backend
+/// that reads none of them.
+///
+/// `Window.begin` of the primary window calls it in each frame and tells every
+/// OS window of a change (`Window.systemAppearanceChanged`), so it is to be
+/// cheap. A backend that is told by the system when it changes reads it anew
+/// then, and wakes the program with `refresh`.
+pub fn systemAppearance(self: Backend) dvui.SystemAppearance {
+    if (comptime !@hasDecl(Implementation, "systemAppearance")) return .{};
+    return self.impl.systemAppearance();
+}
+
 /// Whether the OS window has the system's keyboard focus; true where the
 /// backend can't tell.
 ///

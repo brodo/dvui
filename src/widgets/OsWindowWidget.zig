@@ -153,6 +153,8 @@ pub fn init(
         new_dvui_win.clipboard = cw.clipboard;
         // A window that takes the parent's theme follows the system as the parent does.
         new_dvui_win.system_color_scheme = cw.system_color_scheme;
+        // The primary window tells its children of a change of the system's appearance.
+        new_dvui_win.system_appearance = cw.system_appearance;
         // A program that overrides the system's focus does so for its new windows too.
         new_dvui_win.system_focus_override = cw.system_focus_override;
         new_dvui_win.follow_color_scheme = dvui_win_opts.follow_color_scheme orelse
@@ -338,6 +340,43 @@ test "the system's theme changed reaches each OS window, and those that follow t
         try std.testing.expectEqualStrings(theirs.name, win.theme.name);
     }
     try dvui.testing.settle(Temp.frame);
+}
+
+test "a change of the system's appearance fed to the backend reaches each OS window" {
+    if (!Backend.support_child_os_wins or !@hasDecl(dvui.backend, "systemAppearanceFeed")) return error.SkipZigTest;
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+
+    const Temp = struct {
+        fn frame() !dvui.App.Result {
+            for (0..2) |i| {
+                var os_win = try dvui.osWindow(@src(), .{ .title = "a window", .hidden = true }, .{ .id_extra = i });
+                defer os_win.deinit();
+                dvui.labelNoFmt(@src(), "in a window", .{}, .{});
+            }
+            return .ok;
+        }
+    };
+    try dvui.testing.settle(Temp.frame);
+    const win = t.window;
+    try std.testing.expectEqual(2, win.child_os_wins.count());
+
+    var fed = win.system_appearance;
+    const steps = [_]dvui.SystemAppearance{
+        .{ .accent = .{ .r = 0x35, .g = 0x84, .b = 0xe4 } },
+        .{ .accent = .{ .r = 0x35, .g = 0x84, .b = 0xe4 }, .contrast = .high },
+        .{ .accent = .{ .r = 0x35, .g = 0x84, .b = 0xe4 }, .contrast = .high, .text_scale = 1.5 },
+    };
+    for (steps) |step| {
+        fed = step;
+        t.backend.systemAppearanceFeed(fed);
+        try dvui.testing.settle(Temp.frame);
+        try std.testing.expect(win.system_appearance.eql(fed));
+        var it = win.child_os_wins.iterator();
+        while (it.next()) |child| {
+            try std.testing.expect(child.value_ptr.dvui_win.system_appearance.eql(fed));
+        }
+    }
 }
 
 test "a raise reaches the window's backend" {

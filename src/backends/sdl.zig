@@ -818,6 +818,12 @@ pub fn raise(self: *SDLBackend, _: *dvui.Window) void {
 }
 
 pub fn refresh(_: *SDLBackend) void {
+    wake();
+}
+
+/// Pushes an event that wakes the gui thread from `waitEventTimeout`. Called
+/// from any thread.
+fn wake() void {
     var ue = std.mem.zeroes(c.SDL_Event);
     ue.type = if (sdl3) c.SDL_EVENT_USER else c.SDL_USEREVENT;
     if (sdl3) {
@@ -1085,6 +1091,7 @@ pub fn rotationSet(self: *SDLBackend, rotation: Rotation) void {
 }
 
 pub fn deinit(self: *SDLBackend) void {
+    if (sdl3 and appearance.owner == self) appearance.stop();
     for (self.cursor_backing) |cursor| {
         if (cursor) |cur| {
             if (sdl3) {
@@ -1314,6 +1321,104 @@ pub fn preferredColorScheme(_: *SDLBackend) ?dvui.enums.ColorScheme {
         return dvui.Backend.Common.windowsGetPreferredColorScheme();
     }
     return null;
+}
+
+/// The system's appearance as the watch of the system last read it, and the
+/// watch itself, one for the program. The first `systemAppearance` starts the
+/// watch, and the `deinit` of the backend that started it stops it.
+const appearance = struct {
+    var mutex: std.Io.Mutex = .init;
+    var current: dvui.SystemAppearance = .{};
+    var owner: ?*SDLBackend = null;
+    var portal: dvui.Backend.Common.SettingsPortal = .{};
+    var windows_watch: ?dvui.Backend.Common.WindowsSettingsWatch = null;
+
+    /// Keeps `new` and wakes the gui thread, which takes it in its next frame,
+    /// if it differs from what is kept. Called from any thread.
+    fn set(new: dvui.SystemAppearance) void {
+        mutex.lockUncancelable(dvui.io);
+        const same = current.eql(new);
+        current = new;
+        mutex.unlock(dvui.io);
+        if (!same) wake();
+    }
+
+    fn start(owner_backend: *SDLBackend) void {
+        owner = owner_backend;
+        switch (builtin.os.tag) {
+            .linux => if (!builtin.abi.isAndroid()) {
+                if (portal.start(set)) |read| current = read;
+            },
+            .windows => {
+                current = dvui.Backend.Common.windowsSystemAppearance();
+                windows_watch = dvui.Backend.Common.WindowsSettingsWatch.start(windowsChanged);
+            },
+            .macos => {
+                current = macosRead();
+                dvui_macos_appearance_watch(macosChanged);
+            },
+            else => {},
+        }
+    }
+
+    fn stop() void {
+        switch (builtin.os.tag) {
+            .linux => portal.stop(),
+            .windows => if (windows_watch) |w| {
+                w.stop();
+                windows_watch = null;
+            },
+            // AppKit's observers stay, and change nothing without an owner.
+            else => {},
+        }
+        owner = null;
+        current = .{};
+    }
+
+    fn windowsChanged() void {
+        set(dvui.Backend.Common.windowsSystemAppearance());
+    }
+
+    /// Returns the accent and the contrast AppKit gives. macOS has no scale of
+    /// text for every program, and no colors of a contrast theme.
+    fn macosRead() dvui.SystemAppearance {
+        var rgb: [3]f32 = undefined;
+        return .{
+            .accent = if (dvui_macos_accent(&rgb) != 0)
+                dvui.SystemAppearance.colorFromUnit(rgb[0], rgb[1], rgb[2])
+            else
+                null,
+            .contrast = if (dvui_macos_increase_contrast() != 0) .high else .normal,
+        };
+    }
+
+    fn macosChanged() callconv(.c) void {
+        if (owner != null) set(macosRead());
+    }
+};
+
+extern "c" fn dvui_macos_accent(rgb: *[3]f32) c_int;
+extern "c" fn dvui_macos_increase_contrast() c_int;
+extern "c" fn dvui_macos_appearance_watch(changed: *const fn () callconv(.c) void) void;
+
+/// Returns the system's accent color, contrast and text scale. On Linux they
+/// are read from the desktop's settings portal, on Windows from the user's
+/// settings, and on macOS from AppKit, which has no text scale; each is
+/// followed while the program runs. Elsewhere, and on SDL2, they are the
+/// defaults.
+pub fn systemAppearance(self: *SDLBackend) dvui.SystemAppearance {
+    if (!sdl3) return .{};
+    if (appearance.owner == null) appearance.start(self);
+    appearance.mutex.lockUncancelable(dvui.io);
+    defer appearance.mutex.unlock(dvui.io);
+    return appearance.current;
+}
+
+/// Changes what `systemAppearance` reports to `fed`, until the system's
+/// settings change again, and wakes the program, as a test does that can't
+/// change the system's.
+pub fn systemAppearanceFeed(_: *SDLBackend, fed: dvui.SystemAppearance) void {
+    appearance.set(fed);
 }
 
 pub fn hasFocus(self: *SDLBackend) bool {

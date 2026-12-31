@@ -218,6 +218,11 @@ system_color_scheme: ?dvui.enums.ColorScheme = null,
 /// Whether a change of `system_color_scheme` swaps the built in light and
 /// dark themes of this window. See `InitOptions.follow_color_scheme`.
 follow_color_scheme: bool = false,
+/// The system's accent color, contrast and text scale as the backend last
+/// reported them. Read at `init`, and set by `systemAppearanceChanged`, which
+/// `begin` of the primary window calls when the backend's differ. dvui changes
+/// no theme and no font by it: the program reads it.
+system_appearance: dvui.SystemAppearance = .{},
 
 wd: WidgetData,
 current_parent: Widget,
@@ -377,6 +382,7 @@ pub fn init(
     };
 
     self.system_color_scheme = backend_ctx.preferredColorScheme();
+    self.system_appearance = backend_ctx.systemAppearance();
     self.follow_color_scheme = init_opts.follow_color_scheme orelse
         (init_opts.theme == null and init_opts.color_scheme == null);
     if (init_opts.theme) |t| {
@@ -682,6 +688,22 @@ pub fn systemColorSchemeChanged(self: *Self, scheme: ?dvui.enums.ColorScheme) vo
     var child_win_it = self.child_os_wins.iterator();
     while (child_win_it.next()) |child| {
         child.value_ptr.dvui_win.systemColorSchemeChanged(scheme);
+    }
+}
+
+/// Sets `system_appearance` of this window and of each of its child OS
+/// windows, and of theirs, to `appearance`, and refreshes each, so the
+/// program may make its theme and its fonts from it in the frame.
+///
+/// `begin` of the primary window calls it when `Backend.systemAppearance`
+/// differs from `system_appearance`. A backend that is told of a change on the
+/// gui thread may call it of its primary window too.
+pub fn systemAppearanceChanged(self: *Self, appearance: dvui.SystemAppearance) void {
+    self.system_appearance = appearance;
+    self.refreshWindow(@src(), null);
+    var child_win_it = self.child_os_wins.iterator();
+    while (child_win_it.next()) |child| {
+        child.value_ptr.dvui_win.systemAppearanceChanged(appearance);
     }
 }
 
@@ -1927,6 +1949,13 @@ pub fn begin(
 
     self.extra_frames_needed -|= 1;
 
+    // The primary window tells every OS window of a change of the system's appearance, before
+    // any of them draws in the frame.
+    if (self.is_primary) {
+        const appearance = self.backend.systemAppearance();
+        if (!appearance.eql(self.system_appearance)) self.systemAppearanceChanged(appearance);
+    }
+
     {
         // update animations and remove dead ones
         // animations are checked in `end()` to affect waiting time
@@ -2733,6 +2762,49 @@ test "a window follows by default where the program chose no theme nor color sch
         defer win.deinit();
         try std.testing.expectEqual(case[1], win.follow_color_scheme);
         try std.testing.expectEqual(t.window.backend.preferredColorScheme(), win.system_color_scheme);
+    }
+}
+
+test "a change of the system's accent, contrast and text scale fed to the backend reaches the window" {
+    if (!@hasDecl(dvui.backend, "systemAppearanceFeed")) return error.SkipZigTest;
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    const win = t.window;
+    const Temp = struct {
+        fn frame() !dvui.App.Result {
+            dvui.labelNoFmt(@src(), "a label", .{}, .{});
+            return .ok;
+        }
+    };
+    try dvui.testing.settle(Temp.frame);
+    const theme = win.theme.name;
+
+    const accent: dvui.Color = .{ .r = 0x35, .g = 0x84, .b = 0xe4 };
+    const contrast_colors: dvui.SystemAppearance.ContrastColors = .{
+        .window = .black,
+        .window_text = .white,
+        .highlight = .aqua,
+        .highlight_text = .black,
+        .hotlight = .yellow,
+        .gray_text = .lime,
+        .button_face = .black,
+        .button_text = .white,
+    };
+    const steps = [_]dvui.SystemAppearance{
+        .{ .accent = accent },
+        .{ .accent = accent, .contrast = .high, .contrast_colors = contrast_colors },
+        .{ .accent = accent, .contrast = .high, .contrast_colors = contrast_colors, .text_scale = 1.5 },
+        .{},
+    };
+    for (steps) |fed| {
+        t.backend.systemAppearanceFeed(fed);
+        // The window takes it in the next frame, which the backend's wake asks for.
+        try std.testing.expect(!win.system_appearance.eql(fed));
+        _ = try dvui.testing.step(Temp.frame);
+        try std.testing.expect(win.system_appearance.eql(fed));
+        try dvui.testing.settle(Temp.frame);
+        // dvui changes no theme by it: the program does.
+        try std.testing.expectEqualStrings(theme, win.theme.name);
     }
 }
 
