@@ -1158,14 +1158,23 @@ pub const Entry = struct {
     /// none between glyphs of two faces.
     pub fn kern(fce: *Entry, codepoint1: u32, codepoint2: u32) f32 {
         var face: u8 = 0;
-        var index1 = glyphIndex(&fce.face, codepoint1);
-        var index2 = glyphIndex(&fce.face, codepoint2);
-        if (fce.glyphInfoCached(codepoint1)) |g1| if (fce.glyphInfoCached(codepoint2)) |g2| {
+        var index1: u32 = undefined;
+        var index2: u32 = undefined;
+        // Glyphs asked for before hold their indexes, so the face's table of
+        // characters is read only for the others.
+        const cached1 = fce.glyphInfoCached(codepoint1);
+        const cached2 = fce.glyphInfoCached(codepoint2);
+        if (cached1 != null and cached2 != null) {
+            const g1 = cached1.?;
+            const g2 = cached2.?;
             if (g1.face != g2.face or g1.glyph == no_glyph or g2.glyph == no_glyph) return 0;
             face = g1.face;
             index1 = g1.glyph;
             index2 = g2.glyph;
-        };
+        } else {
+            index1 = glyphIndex(&fce.face, codepoint1);
+            index2 = glyphIndex(&fce.face, codepoint2);
+        }
         const ref = fce.faceRef(face);
         if (impl == .FreeType) {
             var k: c.FT_Vector = undefined;
@@ -1395,6 +1404,24 @@ pub const Entry = struct {
             if (i >= max_segment) break;
         }
         return i;
+    }
+
+    /// Returns the length of the run of printable ASCII that `text` starts
+    /// with and that ends where a segment of `segmentLen` ends: at the end of
+    /// `text`, before a control character, or else at the last word before a
+    /// byte that is not ASCII.  Returns 0 if no such run ends in the first word.
+    /// `text` starts where a segment does.
+    fn asciiRunLen(text: []const u8) usize {
+        var cut: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) : (i += 1) {
+            const b = text[i];
+            if (b < 0x20 or b > 0x7e) break;
+            // a word after a space starts a segment, the space being a cluster alone
+            if (b != ' ' and i > 0 and text[i - 1] == ' ') cut = i;
+        }
+        if (i == text.len or text[i] < 0x80) return i;
+        return cut;
     }
 
     /// True if `segment` is drawn the same unshaped: a control character, or
@@ -1660,6 +1687,12 @@ pub const Entry = struct {
         seg_piece: usize = 0,
         /// The end of the segment being read unshaped.
         direct_end: usize = 0,
+        /// True if the entry's face has no OpenType substitutions nor
+        /// positionings, null until it is asked.
+        simple: ?bool = null,
+        /// True if the pieces are read only for their glyphs to be cached,
+        /// which leaves their kerning out.
+        glyphs_only: bool = false,
         buf: [max_glyphs]Placed = undefined,
 
         /// The most glyphs of a piece that are drawn.
@@ -1675,6 +1708,16 @@ pub const Entry = struct {
                     it.seg = null;
                 }
                 if (it.pos >= it.direct_end) {
+                    const simple = it.simple orelse blk: {
+                        const s = (try it.entry.hbFont(it.gpa, 0)).simple;
+                        it.simple = s;
+                        break :blk s;
+                    };
+                    const run = if (simple) asciiRunLen(it.text[it.pos..]) else 0;
+                    if (run > 0) {
+                        it.direct_end = it.pos + run;
+                        return try it.directPiece();
+                    }
                     const segment = it.text[it.pos..][0..segmentLen(it.text[it.pos..])];
                     if (try it.entry.drawnUnshaped(it.gpa, segment)) {
                         it.direct_end = it.pos + segment.len;
@@ -1710,7 +1753,23 @@ pub const Entry = struct {
         fn directPiece(it: *Pieces) std.mem.Allocator.Error!Piece {
             const text = it.text;
             const start = it.pos;
-            const end = if (isControlByte(text[start])) start + 1 else dvui.grapheme.next(text, start);
+            const b = text[start];
+            if (b >= ascii_start and b < ascii_size and (start + 1 == text.len or text[start + 1] < 0x80)) {
+                // printable ASCII before ASCII is a cluster of one glyph, always cached
+                const gi = it.entry.glyph_info_ascii[b - ascii_start];
+                const kern_before = if (it.kerns(start)) it.kernAt(start, b) else 0;
+                it.buf[0] = .{ .gi = gi, .x = 0, .y = 0 };
+                it.last_codepoint = b;
+                it.pos = start + 1;
+                return .{
+                    .start = start,
+                    .end = start + 1,
+                    .kern = kern_before,
+                    .advance = gi.advance,
+                    .glyphs = it.buf[0..1],
+                };
+            }
+            const end = if (isControlByte(b)) start + 1 else dvui.grapheme.next(text, start);
             var kern_before: f32 = 0;
             var x: f32 = 0;
             var n: usize = 0;
@@ -1724,24 +1783,9 @@ pub const Entry = struct {
                 var gi = try it.entry.glyphInfoGetOrReplacement(it.gpa, if (halfspace) ' ' else codepoint);
                 if (halfspace) gi.advance = @round(gi.advance * 0.5);
 
-                if (it.opts.kerning and it.last_codepoint != 0 and i >= it.next_kern_byte) {
-                    const kk = it.entry.kern(it.last_codepoint, codepoint);
+                if (it.kerns(i)) {
+                    const kk = it.kernAt(i, codepoint);
                     if (i == start) kern_before = kk else x += kk;
-                    if (it.opts.kern_in) |ki| {
-                        if (it.next_kern_idx < ki.len) {
-                            it.next_kern_byte = ki[it.next_kern_idx];
-                            it.next_kern_idx += 1;
-                        }
-                    }
-                    if (kk != 0) if (it.opts.kern_out) |ko| {
-                        // fill in first 0
-                        for (ko) |*k| {
-                            if (k.* == 0) {
-                                k.* = @intCast(i);
-                                break;
-                            }
-                        }
-                    };
                 }
 
                 if (n < max_glyphs) {
@@ -1755,5 +1799,46 @@ pub const Entry = struct {
             it.pos = end;
             return .{ .start = start, .end = end, .kern = kern_before, .advance = x, .glyphs = it.buf[0..n] };
         }
+
+        /// True if the code point at byte `i` is kerned with the one before it.
+        inline fn kerns(it: *const Pieces, i: usize) bool {
+            return it.opts.kerning and !it.glyphs_only and it.last_codepoint != 0 and i >= it.next_kern_byte;
+        }
+
+        /// Returns the kerning between the last code point and `codepoint`,
+        /// which starts at byte `i`, and moves on to the next byte of
+        /// `kern_in` and records `i` in `kern_out` as the options ask.
+        inline fn kernAt(it: *Pieces, i: usize, codepoint: u32) f32 {
+            const kk = it.entry.kern(it.last_codepoint, codepoint);
+            if (it.opts.kern_in) |ki| {
+                if (it.next_kern_idx < ki.len) {
+                    it.next_kern_byte = ki[it.next_kern_idx];
+                    it.next_kern_idx += 1;
+                }
+            }
+            if (kk != 0) if (it.opts.kern_out) |ko| {
+                // fill in first 0
+                for (ko) |*k| {
+                    if (k.* == 0) {
+                        k.* = @intCast(i);
+                        break;
+                    }
+                }
+            };
+            return kk;
+        }
     };
+
+    /// Caches the glyphs `text` is drawn with, as `pieces` reads them, with
+    /// no kerning measured.
+    pub fn cacheGlyphs(
+        self: *Entry,
+        gpa: std.mem.Allocator,
+        text: []const u8,
+        opts: PiecesOptions,
+    ) std.mem.Allocator.Error!void {
+        var it = self.pieces(gpa, text, opts);
+        it.glyphs_only = true;
+        while (try it.next()) |_| {}
+    }
 };

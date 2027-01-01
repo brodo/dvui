@@ -290,6 +290,10 @@ pub fn build(b: *std.Build) !void {
         b.option(bool, "log-error-trace", "If error logs should include the error return trace (automatically enabled with log stack traces)"),
     );
 
+    const bench_text_help = "Run the benchmark of text among the tests (src/text_bench.zig)";
+    const bench_text = b.option(bool, "bench-text", bench_text_help) orelse false;
+    build_options.addOption(bool, "bench_text", bench_text);
+
     const system_include_path = b.option(std.Build.LazyPath, "system_include_path", "system include path");
     const system_framework_path = b.option(std.Build.LazyPath, "system_framework_path", "system framework path");
     const library_path = b.option(std.Build.LazyPath, "library_path", "system library path");
@@ -311,6 +315,7 @@ pub fn build(b: *std.Build) !void {
 
     var dvui_opts = DvuiModuleOptions{
         .b = b,
+        .bench_text = bench_text,
         .target = target,
         .optimize = optimize,
         .test_step = test_step,
@@ -1203,6 +1208,8 @@ const DvuiModuleOptions = struct {
     check_step: ?*std.Build.Step = null,
     test_step: ?*std.Build.Step = null,
     test_filters: []const []const u8,
+    /// True if the tests run each time they are asked, for the benchmark of text to print its figures.
+    bench_text: bool = false,
     use_llvm: ?bool = null,
     use_lld: ?bool = null,
     accesskit: AccesskitOptions = .off,
@@ -1300,7 +1307,9 @@ const DvuiModuleOptions = struct {
                 .use_llvm = self.use_llvm,
                 .use_lld = self.use_lld,
             });
-            step.dependOn(&self.b.addRunArtifact(tests).step);
+            const run = self.b.addRunArtifact(tests);
+            run.has_side_effects = self.bench_text;
+            step.dependOn(&run.step);
         }
     }
 };

@@ -276,8 +276,7 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
     // make sure the cache has all the glyphs we need
     if (opts.kern_in == null) {
         // if kern_in is given, assume we already did this when measuring the text
-        var it = fce.pieces(cw.gpa, utf8_text, pieces_opts);
-        while (try it.next()) |_| {}
+        try fce.cacheGlyphs(cw.gpa, utf8_text, pieces_opts);
     }
 
     // Generate new texture atlas if needed to update glyph uv coords
