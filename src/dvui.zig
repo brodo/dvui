@@ -7641,4 +7641,5 @@ test {
     //std.debug.print("DVUI test\n", .{});
     std.testing.refAllDecls(@This());
     _ = @import("colorbitmap.zig");
+    _ = @import("text_bench.zig");
 }
