@@ -300,6 +300,10 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
     const color = opts.color.opacity(cw.alpha);
     const col: Color.PMA = .fromColor(color);
     const sel_col: ?Color.PMA = if (opts.sel_text_color) |c| .fromColor(c.opacity(cw.alpha)) else null;
+    // a glyph of colour is drawn in its own colours, which white leaves as they are
+    const colour_col: Color.PMA = .fromColor(Color.white.opacity(cw.alpha));
+    const sel_fill = opts.sel_color orelse dvui.themeGet().focus;
+    const colour_sel_col: Color.PMA = .fromColor(Color.white.lerp(sel_fill, 0.4).opacity(cw.alpha));
 
     // Sample fresh per-vertex below when set; leave `col` as the flat
     // fallback for background/selection/underline/strike, which stay flat.
@@ -399,14 +403,17 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
         }
 
         // a selected character drawn in `sel_text_color` takes no gradient
-        const glyph_col = if (sel_in) sel_col orelse col else col;
-        const gradient = if (sel_in and sel_col != null) null else opts.gradient;
+        const text_col = if (sel_in) sel_col orelse col else col;
+        const text_gradient = if (sel_in and sel_col != null) null else opts.gradient;
 
         for (piece.glyphs) |placed| {
             const gi = placed.gi;
             // don't output triangles for a zero-width glyph (space seems to be the only one)
             if (gi.w <= 0) continue;
             if (builder.vertexes.unusedCapacitySlice().len < 4) break;
+            // a glyph of colour keeps its colours, tinted by the selection's where selected
+            const gradient = if (gi.colour) null else text_gradient;
+            const glyph_col = if (!gi.colour) text_col else if (sel_in) colour_sel_col else colour_col;
 
             var gx = x + placed.x * target_fraction;
             if (cw.snap_to_pixels) gx = @round(gx);
@@ -466,7 +473,7 @@ pub fn renderText(opts: TextOptions) Backend.GenericError!void {
                 .x = sel_end_x,
                 .y = @max(sel_max_y, start.y + fce.height * target_fraction * opts.font.line_height_factor),
             })
-            .fill(.{}, .{ .color = .{ .color = opts.sel_color orelse dvui.themeGet().focus }, .fade = 0 });
+            .fill(.{}, .{ .color = .{ .color = sel_fill }, .fade = 0 });
     }
 
     const underlines = [_]?struct { from: f32, to: f32, u: Font.Underline }{

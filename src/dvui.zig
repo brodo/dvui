@@ -380,6 +380,8 @@ pub const useFreeType = @import("default_options").freetype;
 /// needs FreeType.  Else each code point is drawn with its own glyph.
 pub const useHarfBuzz = useFreeType and @import("default_options").harfbuzz;
 pub const useTinyFileDialogs = @import("default_options").tiny_file_dialogs;
+/// True if stb_image is built, which also decodes the PNGs of colour emoji.
+pub const useStbImage = @import("default_options").stb_image;
 pub const useTreeSitter = @import("default_options").tree_sitter;
 
 /// The amount of logical pixels to scroll per "tick" of the scroll wheel.
@@ -7638,4 +7640,5 @@ pub const TreeSitter = if (dvui.useTreeSitter) struct {
 test {
     //std.debug.print("DVUI test\n", .{});
     std.testing.refAllDecls(@This());
+    _ = @import("colorbitmap.zig");
 }

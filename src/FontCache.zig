@@ -14,6 +14,10 @@ const Error = Font.Error;
 
 const impl: enum { FreeType, STB } = if (dvui.useFreeType) .FreeType else .STB;
 
+/// True if the PNGs of CBDT and sbix are drawn: with FreeType, by stb_image.
+const colour_bitmaps = impl == .FreeType and dvui.useStbImage;
+const colorbitmap = @import("colorbitmap.zig");
+
 const Cache = @This();
 
 database: std.ArrayList(Source) = .empty,
@@ -79,6 +83,8 @@ pub fn fallbackAdd(self: *Cache, gpa: std.mem.Allocator, backend: Backend, famil
 const SystemQuestion = union(enum) {
     family: []const u8,
     codepoint: u32,
+    /// A code point, of a font of colour glyphs.
+    emoji: u32,
 };
 
 fn systemKey(question: SystemQuestion, weight: Font.Weight, style: Font.Style) u64 {
@@ -86,7 +92,7 @@ fn systemKey(question: SystemQuestion, weight: Font.Weight, style: Font.Style) u
     h.update(&.{ @backingInt(question), @backingInt(weight), @backingInt(style) });
     switch (question) {
         .family => |f| h.update(f),
-        .codepoint => |cp| h.update(std.mem.asBytes(&cp)),
+        .codepoint, .emoji => |cp| h.update(std.mem.asBytes(&cp)),
     }
     return h.final();
 }
@@ -111,7 +117,11 @@ pub fn systemSource(
     var buf: [4096]u8 = undefined;
     const found = fontconfig.match(.{
         .family = if (question == .family) question.family else null,
-        .codepoint = if (question == .codepoint) question.codepoint else null,
+        .codepoint = switch (question) {
+            .codepoint, .emoji => |cp| cp,
+            .family => null,
+        },
+        .color = question == .emoji,
         .bold = weight == .bold,
         .italic = style == .italic,
     }, &buf);
@@ -254,6 +264,17 @@ const Fallback = struct {
     /// stb_truetype: font units to pixels.  FreeType: 1.
     scale: f32,
     embolden: bool,
+    /// Its colour bitmaps, drawn in place of FreeType's glyphs, if it has any
+    /// and `colour_bitmaps` is true.
+    bitmaps: ?Bitmaps = null,
+};
+
+/// The colour bitmaps of a face, in the strike it is drawn from.
+const Bitmaps = struct {
+    tables: colorbitmap.Tables,
+    strike: colorbitmap.Strike,
+    /// The strike's pixels to the entry's.
+    scale: f32,
 };
 
 /// A face of an entry as HarfBuzz shapes with it, at the entry's size.  It
@@ -323,6 +344,7 @@ const FaceRef = struct {
     face: *FaceHandle,
     scale: f32,
     embolden: bool,
+    bitmaps: ?*const Bitmaps = null,
 };
 
 pub const Entry = struct {
@@ -373,6 +395,8 @@ pub const Entry = struct {
         face: u8 = 0,
         /// The glyph's index in that face, or `no_glyph` where nothing is drawn.
         glyph: u32 = 0,
+        /// True if it is drawn in its own colours, not in the text's.
+        colour: bool = false,
     };
 
     /// The glyph of a code point that is drawn as nothing.
@@ -555,7 +579,12 @@ pub const Entry = struct {
     fn faceRef(self: *Entry, face: u8) FaceRef {
         if (face == 0) return .{ .face = &self.face, .scale = self.scaleFactor, .embolden = self.embolden };
         const f = &self.fallbacks.items[face - 1];
-        return .{ .face = &f.face, .scale = f.scale, .embolden = f.embolden };
+        return .{
+            .face = &f.face,
+            .scale = f.scale,
+            .embolden = f.embolden,
+            .bitmaps = if (f.bitmaps) |*b| b else null,
+        };
     }
 
     /// The index of the glyph of `codepoint` in `face`, 0 where it has none.
@@ -573,7 +602,10 @@ pub const Entry = struct {
     fn loadGlyph(self: *Entry, face: u8, glyph: u32) Error!void {
         const ref = self.faceRef(face);
         const ft = ref.face.*;
-        const flags: i32 = @bitCast(FreeType.glyph_load_flags);
+        var load_flags = FreeType.glyph_load_flags;
+        // FreeType draws the layers of COLR v0 in their colours, into a bitmap of BGRA
+        load_flags.color = ft.*.face_flags & c.FT_FACE_FLAG_COLOR != 0;
+        const flags: i32 = @bitCast(load_flags);
         FreeType.intToError(c.FT_Load_Glyph(ft, glyph, flags)) catch |err| {
             dvui.log.warn("freetype error {any} font {s} trying to FT_Load_Glyph glyph {d}", .{ err, self.name, glyph });
             return Error.FontError;
@@ -596,6 +628,10 @@ pub const Entry = struct {
     /// A control character is always the entry's own face's.
     fn resolve(self: *Entry, gpa: std.mem.Allocator, codepoint: u32) (Error || std.mem.Allocator.Error)!GlyphInfo {
         const own = glyphIndex(&self.face, codepoint);
+        // an emoji is drawn from a face of colour where there is one, even where a face of text has it
+        if (impl == .FreeType and dvui.grapheme.isEmojiPresentation(codepoint) and !self.isColour(0)) {
+            if (try self.colourFaceFor(gpa, codepoint)) |found| return self.generate(found.face, found.glyph);
+        }
         if (own != 0 or isControl(codepoint)) return self.generate(0, own);
         if (try self.fallbackFor(gpa, codepoint)) |found| return self.generate(found.face, found.glyph);
         if (isDefaultIgnorable(codepoint)) return .{
@@ -648,6 +684,37 @@ pub const Entry = struct {
         return self.foundIn(gpa, source, codepoint);
     }
 
+    /// True if face `face` has glyphs of colour: layers FreeType draws, or
+    /// bitmaps dvui draws.
+    fn isColour(self: *Entry, face: u8) bool {
+        if (impl != .FreeType) return false;
+        const ref = self.faceRef(face);
+        return ref.bitmaps != null or ref.face.*.*.face_flags & c.FT_FACE_FLAG_COLOR != 0;
+    }
+
+    /// The first face of colour with a glyph for `codepoint`: among the
+    /// fallbacks opened, then the families of `Cache.fallbacks`, then the
+    /// system's font of colour for it.
+    fn colourFaceFor(self: *Entry, gpa: std.mem.Allocator, codepoint: u32) std.mem.Allocator.Error!?Found {
+        for (1..self.fallbacks.items.len + 1) |i| {
+            const face: u8 = @intCast(i);
+            if (!self.isColour(face)) continue;
+            const glyph = glyphIndex(self.faceRef(face).face, codepoint);
+            if (glyph != 0) return .{ .face = face, .glyph = glyph };
+        }
+        const cw = dvui.current_window orelse return null;
+        const cache = &cw.fonts;
+        for (cache.fallbacks.items) |*family| {
+            const font: Font = .{ .family = family.*, .weight = self.weight, .style = self.style };
+            const source = (try cache.sourceFor(gpa, font)) orelse continue;
+            if (try self.foundIn(gpa, source.@"0", codepoint)) |found| if (self.isColour(found.face)) return found;
+        }
+        const source = (try cache.systemSource(gpa, .{ .emoji = codepoint }, self.weight, self.style)) orelse
+            return null;
+        const found = (try self.foundIn(gpa, source, codepoint)) orelse return null;
+        return if (self.isColour(found.face)) found else null;
+    }
+
     fn foundIn(self: *Entry, gpa: std.mem.Allocator, source: Source, codepoint: u32) std.mem.Allocator.Error!?Found {
         const face = (try self.fallbackFace(gpa, source)) orelse return null;
         const glyph = glyphIndex(self.faceRef(face).face, codepoint);
@@ -683,7 +750,13 @@ pub const Entry = struct {
                 return null;
             };
             const px: u32 = @intFromFloat(@max(1, @round(self.em_px)));
-            FreeType.intToError(c.FT_Set_Pixel_Sizes(fallback.face, px, px)) catch |err| {
+            if (colour_bitmaps) fallback.bitmaps = self.bitmapsOf(source);
+            const colour = fallback.face.*.face_flags & c.FT_FACE_FLAG_COLOR != 0 or fallback.bitmaps != null;
+            // synthetic bold would smear a colour glyph's first layer alone
+            if (colour) fallback.embolden = false;
+            FreeType.intToError(c.FT_Set_Pixel_Sizes(fallback.face, px, px)) catch |err| sized: {
+                // a face of bitmaps alone is sized to one of its strikes, and its bitmaps scaled
+                if (fallback.bitmaps != null and selectSize(fallback.face, px)) break :sized;
                 dvui.log.warn("freetype error {any} sizing the fallback {s} of {s}", .{ err, source.familyName(), self.name });
                 _ = c.FT_Done_Face(fallback.face);
                 return null;
@@ -698,6 +771,33 @@ pub const Entry = struct {
         }
         self.fallbacks.appendAssumeCapacity(fallback);
         return @intCast(self.fallbacks.items.len);
+    }
+
+    /// Returns the colour bitmaps of `source` in the strike nearest the
+    /// entry's size, scaled to its pixels per em and at most to its line's
+    /// height, or null if it has none.
+    fn bitmapsOf(self: *const Entry, source: Source) ?Bitmaps {
+        const tables = colorbitmap.find(source.bytes, source.index & 0xffff) orelse return null;
+        const strike = colorbitmap.strike(tables, self.em_px) orelse return null;
+        var scale = self.em_px / @as(f32, @floatFromInt(@max(1, strike.ppem)));
+        if (strike.line_height > 0) scale = @min(scale, self.height / @as(f32, @floatFromInt(strike.line_height)));
+        return .{ .tables = tables, .strike = strike, .scale = scale };
+    }
+
+    /// Sizes `face`, one of fixed sizes, to its smallest size of at least
+    /// `px` pixels, else its largest.  Returns false if it has none.
+    fn selectSize(face: c.FT_Face, px: u32) bool {
+        const n: usize = @intCast(@max(0, face.*.num_fixed_sizes));
+        if (n == 0) return false;
+        var best: usize = 0;
+        for (0..n) |i| {
+            const size = face.*.available_sizes[i].y_ppem;
+            const b = face.*.available_sizes[best].y_ppem;
+            const want: c.FT_Pos = @as(c.FT_Pos, @intCast(px)) * 64;
+            if (size >= want and (b < want or size < b)) best = i;
+            if (size < want and b < want and size > b) best = i;
+        }
+        return c.FT_Select_Size(face, @intCast(best)) == 0;
     }
 
     /// This needs to be called before rendering of glyphs as the uv coordinates
@@ -771,6 +871,12 @@ pub const Entry = struct {
 
             if (gi.glyph == no_glyph) {
                 // drawn as nothing
+            } else if (colour_bitmaps and gi.colour and ref.bitmaps != null) {
+                const stride: usize = @trunc(s.w);
+                const at = @as(usize, @intCast(y + pad)) * stride + @as(usize, @intCast(x + pad));
+                if (try drawBitmap(gpa, ref.bitmaps.?, gi, pixels[at..], stride)) {
+                    row_height = @max(row_height, @as(u32, @trunc(gi.h)));
+                }
             } else if (impl == .FreeType) blk: {
                 self.loadGlyph(gi.face, gi.glyph) catch {
                     break :blk; // will skip the failing glyph
@@ -780,16 +886,22 @@ pub const Entry = struct {
                 //std.debug.print("bitmap,{d},{d},{d}\n", .{codepoint, bitmap.width, bitmap.rows});
                 row_height = @max(row_height, bitmap.rows);
                 var row: i32 = 0;
+                const bgra = bitmap.pixel_mode == c.FT_PIXEL_MODE_BGRA;
                 while (row < bitmap.rows) : (row += 1) {
                     var col: i32 = 0;
                     while (col < bitmap.width) : (col += 1) {
-                        const src = bitmap.buffer[@as(usize, @intCast(row * bitmap.pitch + col))];
-
                         // because of the extra edge, offset by 1 row and 1 col
                         const di = @as(usize, @intCast((y + row + pad) * @as(i32, @trunc(s.w)) + (x + col + pad)));
 
-                        // premultiplied white
-                        pixels[di] = .{ .r = src, .g = src, .b = src, .a = src };
+                        if (bgra) {
+                            // FreeType's BGRA is premultiplied already
+                            const p = bitmap.buffer + @as(usize, @intCast(row * bitmap.pitch + col * 4));
+                            pixels[di] = .{ .r = p[2], .g = p[1], .b = p[0], .a = p[3] };
+                        } else {
+                            const src = bitmap.buffer[@as(usize, @intCast(row * bitmap.pitch + col))];
+                            // premultiplied white
+                            pixels[di] = .{ .r = src, .g = src, .b = src, .a = src };
+                        }
                     }
                 }
             } else {
@@ -863,6 +975,54 @@ pub const Entry = struct {
         return self.texture_atlas_cache.?;
     }
 
+    /// Decodes the PNG of colour glyph `gi` and draws it scaled to its size
+    /// into `out`, whose rows are `stride` pixels apart.  Each pixel is the
+    /// mean of the PNG's pixels it covers.  Returns false if the PNG can't be
+    /// read, which leaves the glyph empty.
+    fn drawBitmap(
+        gpa: std.mem.Allocator,
+        b: *const Bitmaps,
+        gi: *const GlyphInfo,
+        out: []dvui.Color.PMA,
+        stride: usize,
+    ) std.mem.Allocator.Error!bool {
+        const bm = colorbitmap.glyph(b.tables, b.strike, gi.glyph) orelse return false;
+        const img = dvui.Color.PMAImage.fromImageFile("colour glyph", gpa, bm.png) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => return false,
+        };
+        defer gpa.free(img.pma);
+        const dw: usize = @trunc(gi.w);
+        const dh: usize = @trunc(gi.h);
+        const sw: usize = img.width;
+        const sh: usize = img.height;
+        if (sw == 0 or sh == 0) return false;
+        for (0..dh) |dy| {
+            const y0 = dy * sh / dh;
+            const y1 = @max(y0 + 1, (dy + 1) * sh / dh);
+            for (0..dw) |dx| {
+                const x0 = dx * sw / dw;
+                const x1 = @max(x0 + 1, (dx + 1) * sw / dw);
+                var sum: [4]u32 = @splat(0);
+                for (y0..y1) |sy| for (x0..x1) |sx| {
+                    const p = img.pma[sy * sw + sx];
+                    sum[0] += p.r;
+                    sum[1] += p.g;
+                    sum[2] += p.b;
+                    sum[3] += p.a;
+                };
+                const n: u32 = @intCast((y1 - y0) * (x1 - x0));
+                out[dy * stride + dx] = .{
+                    .r = @intCast(sum[0] / n),
+                    .g = @intCast(sum[1] / n),
+                    .b = @intCast(sum[2] / n),
+                    .a = @intCast(sum[3] / n),
+                };
+            }
+        }
+        return true;
+    }
+
     /// The glyph `codepoint` is drawn with, as `glyphInfoGet`; where reading
     /// it fails, the glyph for `std.unicode.replacement_character`.
     pub fn glyphInfoGetOrReplacement(
@@ -920,6 +1080,22 @@ pub const Entry = struct {
     fn generate(self: *Entry, face: u8, glyph: u32) Error!GlyphInfo {
         const ref = self.faceRef(face);
         const gi: GlyphInfo = if (impl == .FreeType) blk: {
+            if (ref.bitmaps) |b| if (colorbitmap.glyph(b.tables, b.strike, glyph)) |bm| {
+                const w: f32 = @floatFromInt(bm.width);
+                const h: f32 = @floatFromInt(bm.height);
+                break :blk .{
+                    .advance = bm.advance * b.scale,
+                    .leftBearing = @round(@as(f32, @floatFromInt(bm.left)) * b.scale),
+                    .topBearing = @round(@as(f32, @floatFromInt(bm.top)) * b.scale),
+                    .w = @max(1, @round(w * b.scale)),
+                    .h = @max(1, @round(h * b.scale)),
+                    .uv = .{ 0, 0 },
+                    .face = face,
+                    .glyph = glyph,
+                    .colour = true,
+                };
+            };
+
             // Metrics come from the rasterized bitmap, so the quad, its uv span
             // and the atlas pixels are all the same numbers by construction.
             try self.loadGlyph(face, glyph);
@@ -937,6 +1113,7 @@ pub const Entry = struct {
                 .uv = .{ 0, 0 },
                 .face = face,
                 .glyph = glyph,
+                .colour = bitmap.pixel_mode == c.FT_PIXEL_MODE_BGRA,
             };
         } else blk: {
             const g: c_int = @intCast(glyph);
@@ -1296,6 +1473,10 @@ pub const Entry = struct {
         if (len > cluster.len) return null;
         const cp = std.unicode.utf8Decode(cluster[0..len]) catch return null;
         if (isControl(cp)) return null;
+        // a cluster that asks for an emoji by U+FE0F is shaped with a face of colour where one has it
+        if (impl == .FreeType and dvui.grapheme.asksEmoji(cluster) and !self.isColour(0)) {
+            if (try self.colourFaceFor(gpa, cp)) |found| return found.face;
+        }
         const gi = try self.glyphInfoGetOrReplacement(gpa, cp);
         if (gi.glyph == no_glyph or gi.glyph == 0) return null;
         // a code point no face has is drawn with the replacement character
