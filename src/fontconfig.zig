@@ -99,6 +99,8 @@ pub const Query = struct {
     codepoint: ?u32 = null,
     bold: bool = false,
     italic: bool = false,
+    /// True to ask for a font of colour glyphs, as of emoji.
+    color: bool = false,
 };
 
 pub const Match = struct {
@@ -136,7 +138,11 @@ pub fn match(query: Query, buf: []u8) ?Match {
     }
     _ = a.FcPatternAddInteger(pattern, "weight", if (query.bold) weight_bold else weight_regular);
     _ = a.FcPatternAddInteger(pattern, "slant", if (query.italic) slant_italic else slant_roman);
-    _ = a.FcPatternAddBool(pattern, "scalable", FcTrue);
+    if (query.color) {
+        _ = a.FcPatternAddBool(pattern, "color", FcTrue);
+    } else {
+        _ = a.FcPatternAddBool(pattern, "scalable", FcTrue);
+    }
     _ = a.FcConfigSubstitute(null, pattern, FcMatchPattern);
     a.FcDefaultSubstitute(pattern);
 

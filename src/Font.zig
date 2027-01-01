@@ -773,6 +773,100 @@ test "a line of Latin, Greek, Japanese and Korean is drawn with the system's fon
     try std.testing.expect(SystemTest.checked);
 }
 
+const EmojiTest = struct {
+    /// Ten emoji between words: one of a code point each, a heart asked as an
+    /// emoji by U+FE0F, a family joined by ZWJ and a flag of two regional indicators.
+    const line = "one \u{1F600} two \u{1F389} three \u{1F44D} four \u{1F680} five \u{2764}\u{FE0F} six " ++
+        "\u{1F431} seven \u{1F30D} eight \u{1F355} nine \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} ten " ++
+        "\u{1F1E9}\u{1F1EA} end";
+    const font: Font = .{ .family = array("Vera Sans"), .size = 20 };
+    var checked = false;
+    var colour_glyphs: usize = 0;
+
+    /// True if `p` is a pixel of colour, far from grey, and mostly opaque.
+    fn coloured(p: dvui.Color.PMA) bool {
+        const hi = @max(p.r, p.g, p.b);
+        const lo = @min(p.r, p.g, p.b);
+        return p.a > 128 and hi - lo > 64;
+    }
+
+    fn frame() !dvui.App.Result {
+        var box = dvui.box(@src(), .{ .dir = .vertical }, .{ .expand = .both, .background = true, .style = .window });
+        // the whole line selected, as a selection by the mouse or by Ctrl+A draws it
+        try dvui.renderText(.{
+            .font = font,
+            .text = line,
+            .rs = box.data().contentRectScale(),
+            .color = .black,
+            .sel_start = 0,
+            .sel_end = line.len,
+        });
+        box.deinit();
+
+        if (!checked) {
+            checked = true;
+            const cw = dvui.currentWindow();
+            const gpa = cw.gpa;
+            const fce = try dvui.fontCacheGet(font);
+            var glyphs = fce.pieces(gpa, line, .{});
+            while (try glyphs.next()) |_| {}
+            // the atlas the glyphs are drawn from, as `renderText` makes it
+            const atlas = try fce.getTextureAtlas(gpa, cw.backend);
+            const pixels: [*]const dvui.Color.PMA = @ptrCast(@alignCast(atlas.ptr));
+            var it = fce.pieces(gpa, line, .{});
+            colour_glyphs = 0;
+            var coloured_glyphs: usize = 0;
+            while (try it.next()) |piece| {
+                if (piece.glyphs.len != 1 or !piece.glyphs[0].gi.colour) continue;
+                const gi = piece.glyphs[0].gi;
+                colour_glyphs += 1;
+                // scaled to the line, not drawn at the size of the font's bitmaps
+                try std.testing.expect(gi.h > 0 and gi.h <= fce.height + 1);
+                try std.testing.expect(gi.w > 0 and gi.w <= 2 * fce.height);
+                // drawn in its colours into the atlas; Noto's family is grey, the others are of colour
+                const x0: usize = @intFromFloat(gi.uv[0] * @as(f32, @floatFromInt(atlas.width)));
+                const y0: usize = @intFromFloat(gi.uv[1] * @as(f32, @floatFromInt(atlas.height)));
+                var opaque_found = false;
+                var colour_found = false;
+                for (0..@intFromFloat(gi.h)) |y| for (0..@intFromFloat(gi.w)) |x| {
+                    const p = pixels[(y0 + y) * atlas.width + x0 + x];
+                    if (p.a > 128) opaque_found = true;
+                    if (coloured(p)) colour_found = true;
+                };
+                try std.testing.expect(opaque_found);
+                if (colour_found) coloured_glyphs += 1;
+            }
+            try std.testing.expect(coloured_glyphs >= 9);
+            // the line is as tall as one of text alone, but for the rounding of the emoji's pixels
+            try std.testing.expectApproxEqAbs(font.textSize("one two").h, font.textSize(line).h, 1);
+        }
+        return .ok;
+    }
+};
+
+test "a line with ten emoji between words is drawn in their colours and selected" {
+    if (!dvui.useFreeType or !dvui.useStbImage or !@import("fontconfig.zig").available()) return error.SkipZigTest;
+    var buf: [4096]u8 = undefined;
+    const m = @import("fontconfig.zig").match(.{ .codepoint = 0x1F600, .color = true }, &buf) orelse
+        return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const file = std.Io.Dir.cwd().readFileAlloc(std.testing.io, m.path, gpa, .limited(256 << 20)) catch
+        return error.SkipZigTest;
+    defer std.testing.allocator.free(file);
+    if (@import("colorbitmap.zig").find(file, m.index) == null) {
+        std.debug.print("skipped: {s} has no colour bitmaps\n", .{m.path});
+        return error.SkipZigTest;
+    }
+
+    var t = try dvui.testing.init(.{ .window_size = .{ .w = 900, .h = 80 }, .system_fonts = true });
+    defer t.deinit();
+    EmojiTest.checked = false;
+
+    try dvui.testing.settle(EmojiTest.frame);
+    try std.testing.expect(EmojiTest.checked);
+    try std.testing.expectEqual(10, EmojiTest.colour_glyphs);
+}
+
 test "DOCIMG synthetic bold from a family with only a regular face" {
     var t = try dvui.testing.init(.{ .window_size = .{ .w = 680, .h = 150 } });
     defer t.deinit();

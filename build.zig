@@ -1271,6 +1271,11 @@ const DvuiModuleOptions = struct {
         );
         ret.addOption(
             bool,
+            "stb_image",
+            self.stb_image orelse @panic("makeDefaults: stb_image was null"),
+        );
+        ret.addOption(
+            bool,
             "tree_sitter",
             self.tree_sitter orelse @panic("makeDefaults: tree_sitter was null"),
         );
