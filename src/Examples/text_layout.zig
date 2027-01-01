@@ -176,7 +176,7 @@ pub fn layoutText() void {
 
         // a box is one character of the text, which the program draws
         tl.addText("A box flows with the words, as this button ", .{});
-        const chip_size = dvui.Font.theme(.body).textSize("chip").pad(.{ .x = 6, .w = 6 });
+        const chip_size = dvui.Font.theme(.body).textSize("chip").size.pad(.{ .x = 6, .w = 6 });
         if (tl.addBox(.{ .text = "[chip]", .size = chip_size })) |box| {
             if (dvui.button(@src(), "chip", .{}, .{ .rect = box.rect, .margin = .{}, .padding = .{ .x = 6, .w = 6 } })) {
                 dvui.dialog(@src(), .{}, .{ .modal = false, .title = "Chip", .message = "You clicked the chip" });

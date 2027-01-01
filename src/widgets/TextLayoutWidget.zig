@@ -2398,7 +2398,7 @@ pub fn addBox(self: *TextLayoutWidget, init_opts: AddBoxOptions) ?Box {
     // line to itself
     const font = self.data().options.fontGet();
     var font_ascent: f32 = undefined;
-    const font_size = font.textSizeEx("M", .{ .ascent_out = &font_ascent });
+    const font_size = font.textSizeEx("M", .{ .ascent_out = &font_ascent }).size;
     const ascent = if (init_opts.block) size.h else font_ascent + (size.h - font_size.h) / 2;
     self.lineAscent(ascent);
 
@@ -3575,7 +3575,7 @@ test "a box within a line flows with the words, is selected and copied whole, an
             const font = tl.data().options.fontGet();
             line_height = font.lineHeight();
             tl.addText("ab ", .{});
-            const w = if (overflow) tl.data().contentRect().w - font.textSize("ab ").w + 1 else 40;
+            const w = if (overflow) tl.data().contentRect().w - font.textSize("ab ").size.w + 1 else 40;
             box = tl.addBox(.{ .text = "#12", .size = .{ .w = w, .h = 10 } });
             if (box) |b| {
                 if (dvui.button(@src(), "", .{}, .{ .rect = b.rect, .tag = "chip" })) clicked = true;

@@ -598,13 +598,13 @@ const ShapeTest = struct {
             const fraction = if (snap) 1 / ss else font.size / sized.em_height;
             for ([_][]const u8{ "Hello", "AVATAR To", "Wavy" }) |text| {
                 const expected = try unshapedWidth(sized, text, snap) * fraction;
-                try t.expectApproxEqAbs(expected, font.textSize(text).w, 0.001);
+                try t.expectApproxEqAbs(expected, font.textSize(text).size.w, 0.001);
             }
 
             // a measure never ends inside a grapheme cluster
             const zoe = "Zoe\u{308}";
-            const before = font.textSize("Zo").w;
-            const whole = font.textSize(zoe).w;
+            const before = font.textSize("Zo").size.w;
+            const whole = font.textSize(zoe).size.w;
             var w = before;
             while (w <= whole + 1) : (w += 0.25) {
                 for ([_]EndMetric{ .before, .nearest }) |metric| {
@@ -617,7 +617,7 @@ const ShapeTest = struct {
             if (dvui.useHarfBuzz) {
                 // HarfBuzz composes e and a combining acute accent into the
                 // é the font has, so it measures as é
-                try t.expectEqual(font.textSize("\u{e9}").w, font.textSize("e\u{301}").w);
+                try t.expectEqual(font.textSize("\u{e9}").size.w, font.textSize("e\u{301}").size.w);
                 // a shaped run measures what it draws, its pieces' advances
                 const text = "Zoe\u{308} na\u{ef}ve";
                 var it = sized.pieces(dvui.currentWindow().gpa, text, .{});
@@ -627,7 +627,7 @@ const ShapeTest = struct {
                     x += if (snap) @round(piece.kern) + @round(piece.advance) else piece.kern + piece.advance;
                 }
                 try t.expectEqual(9, n);
-                try t.expectApproxEqAbs(x * fraction, font.textSize(text).w, 2);
+                try t.expectApproxEqAbs(x * fraction, font.textSize(text).size.w, 2);
             }
         }
 
@@ -677,7 +677,7 @@ const FallbackTest = struct {
             const replacement = try glyph(std.unicode.replacement_character);
             try std.testing.expect(same(try glyph('한'), replacement));
             try std.testing.expectEqual(0, (try glyph('A')).face);
-            without = font.textSize(line);
+            without = font.textSize(line).size;
 
             // the fallback is asked once it is added, and the entries found without it are dropped
             try dvui.addFontFallback(korean);
@@ -695,7 +695,7 @@ const FallbackTest = struct {
             try std.testing.expectEqual(Cache.Entry.no_glyph, tag.glyph);
             // no kerning between glyphs of two faces
             try std.testing.expectEqual(0, (try dvui.fontCacheGet(font)).kern('A', '한'));
-            with = font.textSize(line);
+            with = font.textSize(line).size;
         }
 
         var box = dvui.box(@src(), .{ .dir = .vertical }, .{ .expand = .both, .background = true, .style = .window });
@@ -745,7 +745,7 @@ const SystemTest = struct {
             // Vera has no kana, kanji nor Hangul
             try std.testing.expect(faces > 0);
             // measured as drawn
-            try std.testing.expect(font.textSize("日本語").w > 0);
+            try std.testing.expect(font.textSize("日本語").size.w > 0);
 
             // a family that was not added is found among the system's fonts
             var buf: [4096]u8 = undefined;
@@ -838,7 +838,7 @@ const EmojiTest = struct {
             }
             try std.testing.expect(coloured_glyphs >= 9);
             // the line is as tall as one of text alone, but for the rounding of the emoji's pixels
-            try std.testing.expectApproxEqAbs(font.textSize("one two").h, font.textSize(line).h, 1);
+            try std.testing.expectApproxEqAbs(font.textSize("one two").size.h, font.textSize(line).size.h, 1);
         }
         return .ok;
     }
