@@ -1151,8 +1151,31 @@ pub fn clipboardPasteRequest(self: *SDLBackend) !void {
     self.paste_requested = true; // handled in begin()
 }
 
+/// True if the clipboard holds text. Asks no other program and never waits.
+///
+/// On X11 and Wayland SDL3 answers from the types the clipboard's owner
+/// offered, which SDL learns as the owner changes. `SDL_HasClipboardText`
+/// would fetch the whole text from the owner on X11, wait up to a second for
+/// an owner that stopped answering, and then take the clipboard itself with
+/// no text. On Windows and macOS SDL learns the types only at some events,
+/// so the system's clipboard is asked, which answers without its owner.
 pub fn clipboardHasText(_: *SDLBackend) bool {
-    return if (sdl3) c.SDL_HasClipboardText() else c.SDL_HasClipboardText() == c.SDL_TRUE;
+    if (!sdl3) return c.SDL_HasClipboardText() == c.SDL_TRUE;
+    const p = c.SDL_GetCurrentVideoDriver();
+    const driver = if (p == null) "" else std.mem.span(p);
+    if (!std.mem.eql(u8, driver, "x11") and !std.mem.eql(u8, driver, "wayland")) return c.SDL_HasClipboardText();
+    var count: usize = 0;
+    const types = c.SDL_GetClipboardMimeTypes(&count) orelse return false;
+    defer c.SDL_free(@ptrCast(types));
+    for (types[0..count]) |t| {
+        if (t == null) continue;
+        const name = std.mem.span(t);
+        if (std.mem.eql(u8, name, "text/plain")) return true;
+        for (ClipboardOffer.text_names) |text_name| {
+            if (std.mem.eql(u8, name, text_name)) return true;
+        }
+    }
+    return false;
 }
 
 pub fn clipboardTextSet(self: *SDLBackend, text: []const u8) !void {
@@ -3485,6 +3508,31 @@ test "the program is named to SDL by the app id and the name given" {
     try std.testing.expectEqualStrings("org.example.Named", std.mem.span(id));
     const name = c.SDL_GetAppMetadataProperty(c.SDL_PROP_APP_METADATA_NAME_STRING) orelse return error.NoName;
     try std.testing.expectEqualStrings("Named", std.mem.span(name));
+}
+
+test "the clipboard holds text after text is set, and none after another format or none" {
+    if (!sdl3) return error.SkipZigTest;
+    var back = try initWindow(.{
+        .io = std.testing.io,
+        .size = .{ .w = 300, .h = 200 },
+        .vsync = false,
+        .title = "",
+        .app = "Clipboard",
+        .org = "",
+        .hidden = true,
+        .persist_window_geometry = false,
+    });
+    defer back.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    back.arena = arena.allocator();
+
+    try back.clipboardTextSet("held");
+    try std.testing.expect(back.clipboardHasText());
+    try back.clipboardFormatsSet(&.{.{ .mime_type = "image/png", .data = "png" }});
+    try std.testing.expect(!back.clipboardHasText());
+    try toErr(c.SDL_ClearClipboardData(), "SDL_ClearClipboardData in test");
+    try std.testing.expect(!back.clipboardHasText());
 }
 
 test {
