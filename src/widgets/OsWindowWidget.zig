@@ -388,6 +388,62 @@ test "a raise reaches the window's backend" {
     try std.testing.expectEqual(1, t.backend.raises);
 }
 
+test "a backend with no OS window opens two OS windows, and a quit clears its open flag" {
+    if (dvui.backend.kind != .sdl3) return error.SkipZigTest;
+    const c = dvui.backend.c;
+    var back = try dvui.backend.initWindowless(.{
+        .io = std.testing.io,
+        .size = .{ .w = 300, .h = 200 },
+        .vsync = false,
+        .title = "",
+        .app = "",
+        .org = "",
+        .persist_window_geometry = false,
+    });
+    defer back.deinit();
+    try std.testing.expect(back.window == null);
+
+    var open = true;
+    var win = try dvui.Window.init(@src(), std.testing.allocator, back.backend(), .{
+        .open_flag = &open,
+        .color_scheme = .light,
+        .keybinds = .windows,
+    });
+    defer win.deinit();
+    win.fonts.system_fonts = false;
+    try win.begin(0);
+    defer _ = win.end(.{}) catch {};
+
+    const Temp = struct {
+        fn frame() !dvui.App.Result {
+            for (0..2) |i| {
+                var os_win = try dvui.osWindow(@src(), .{
+                    .title = "a window",
+                    .size = .{ .w = 200, .h = 150 },
+                    .persist_geometry = false,
+                    .hidden = true,
+                }, .{ .id_extra = i });
+                defer os_win.deinit();
+                dvui.labelNoFmt(@src(), "in a window", .{}, .{});
+            }
+            return .ok;
+        }
+    };
+    try dvui.testing.settle(Temp.frame);
+    try std.testing.expectEqual(2, win.child_os_wins.count());
+    var count: c_int = 0;
+    c.SDL_free(@ptrCast(c.SDL_GetWindows(&count)));
+    try std.testing.expectEqual(2, count);
+
+    var event = std.mem.zeroes(c.SDL_Event);
+    event.type = c.SDL_EVENT_QUIT;
+    try std.testing.expect(c.SDL_PushEvent(&event));
+    try back.addAllEvents(&win);
+    try std.testing.expect(open);
+    _ = try dvui.testing.step(Temp.frame);
+    try std.testing.expect(!open);
+}
+
 const std = @import("std");
 const builtin = @import("builtin");
 const dvui = @import("../dvui.zig");

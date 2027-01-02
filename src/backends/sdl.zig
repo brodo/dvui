@@ -28,8 +28,11 @@ io: std.Io,
 // allocator that is reset each frame. Passed in via `SDL_Backend.begin`
 arena: std.mem.Allocator = undefined,
 
-window: *c.SDL_Window,
+/// The OS window, or null for a backend made by `initWindowless`.
+window: ?*c.SDL_Window,
 renderer: *c.SDL_Renderer,
+/// The 1x1 surface `renderer` draws on if the backend has no window, which it owns.
+surface: ?*c.SDL_Surface = null,
 
 /// Optional hook invoked during `Window.begin` just before pixel/window sizes are queried.
 /// Useful to sync AppKit window state into SDL (e.g. during Space / zoom animations).
@@ -232,6 +235,52 @@ pub fn initWindowSecondary(parent: *SDLBackend, dvui_winid: dvui.Id, child_win_o
     return back;
 }
 
+/// SDL backend initialisation with no OS window, for a program whose windows are all
+/// `dvui.osWindow`s. It starts SDL as `initWindow` does, and its `dvui.Window` runs frames,
+/// receives the events that belong to no window, as a quit, and hands each event of an OS
+/// window to that window. What it draws goes to a 1x1 surface and is never shown.
+///
+/// `init_options` give the defaults of the OS windows opened from it, as `initWindow`'s do.
+/// Its `position`, `hidden` and `fullscreen` are not read.
+pub fn initWindowless(init_options: InitOptions) !SDLBackend {
+    if (init_options.app_id) |id| appIdSet(id, init_options.app);
+    try initSDL();
+    errdefer c.SDL_Quit();
+
+    const surface = (if (sdl3)
+        c.SDL_CreateSurface(1, 1, c.SDL_PIXELFORMAT_RGBA32)
+    else
+        c.SDL_CreateRGBSurfaceWithFormat(0, 1, 1, 32, c.SDL_PIXELFORMAT_RGBA32)) orelse
+        return logErr("SDL_CreateSurface in initWindowless");
+    errdefer if (sdl3) c.SDL_DestroySurface(surface) else c.SDL_FreeSurface(surface);
+    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse
+        return logErr("SDL_CreateSoftwareRenderer in initWindowless");
+    errdefer c.SDL_DestroyRenderer(renderer);
+    try toErr(c.SDL_SetRenderDrawBlendMode(renderer, pmaBlendMode()), "SDL_SetRenderDrawBlendMode in initWindowless");
+
+    var back = initAnyWindow(init_options.io, null, renderer);
+    back.surface = surface;
+    back.init_opts_save = init_options;
+    back.ak_should_initialized = false;
+    back.we_own_window = true;
+    back.clear_window_on_begin = true;
+    return back;
+}
+
+/// Returns the blend mode of premultiplied alpha, which every renderer of the backend draws with:
+/// * rendering to a texture and then rendering the texture works the same
+/// * any filtering happening across pixels won't bleed in transparent rgb values
+fn pmaBlendMode() c.SDL_BlendMode {
+    return c.SDL_ComposeCustomBlendMode(
+        c.SDL_BLENDFACTOR_ONE,
+        c.SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+        c.SDL_BLENDOPERATION_ADD,
+        c.SDL_BLENDFACTOR_ONE,
+        c.SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+        c.SDL_BLENDOPERATION_ADD,
+    );
+}
+
 fn createWindowRenderer(options: InitOptions) !struct {
     win: *c.SDL_Window,
     renderer: *c.SDL_Renderer,
@@ -381,11 +430,7 @@ fn createWindowRenderer(options: InitOptions) !struct {
     };
     errdefer c.SDL_DestroyRenderer(renderer);
 
-    // do premultiplied alpha blending:
-    // * rendering to a texture and then rendering the texture works the same
-    // * any filtering happening across pixels won't bleed in transparent rgb values
-    const pma_blend = c.SDL_ComposeCustomBlendMode(c.SDL_BLENDFACTOR_ONE, c.SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, c.SDL_BLENDOPERATION_ADD, c.SDL_BLENDFACTOR_ONE, c.SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, c.SDL_BLENDOPERATION_ADD);
-    try toErr(c.SDL_SetRenderDrawBlendMode(renderer, pma_blend), "SDL_SetRenderDrawBlendMode in initWindow");
+    try toErr(c.SDL_SetRenderDrawBlendMode(renderer, pmaBlendMode()), "SDL_SetRenderDrawBlendMode in initWindow");
 
     // do fullscreen/maximize after window creation so the original geometry is saved:
     // position window -> fullscreen -> quit -> restart -> unfullscreen should restore original position
@@ -621,12 +666,19 @@ fn configureBackend(back: *SDLBackend, options: InitOptions) !void {
 /// OS window is owned by calling code.
 /// See also `initWindow`.
 pub fn init(io: std.Io, window: *c.SDL_Window, renderer: *c.SDL_Renderer) SDLBackend {
+    return initAnyWindow(io, window, renderer);
+}
+
+/// Returns a backend that draws with `renderer`, on `window`, or on no window if it is null.
+fn initAnyWindow(io: std.Io, window: ?*c.SDL_Window, renderer: *c.SDL_Renderer) SDLBackend {
     dvui.io = io;
     if (sdl3 and builtin.os.tag == .macos) {
         dvui_macos_monitor_install();
-        const props = c.SDL_GetWindowProperties(window);
-        if (c.SDL_GetPointerProperty(props, c.SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, null)) |nswindow| {
-            dvui_macos_disable_titlebar_separator(nswindow);
+        if (window) |w| {
+            const props = c.SDL_GetWindowProperties(w);
+            if (c.SDL_GetPointerProperty(props, c.SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, null)) |nswindow| {
+                dvui_macos_disable_titlebar_separator(nswindow);
+            }
         }
     }
     return SDLBackend{ .io = io, .window = window, .renderer = renderer };
@@ -661,7 +713,9 @@ pub fn setIconFromFileContent(self: *SDLBackend, file_content: []const u8) !void
     try self.setIconFromABGR8888(data, icon_w, icon_h);
 }
 
+/// Sets the window's icon. Does nothing if the backend has no window.
 pub fn setIconFromABGR8888(self: *SDLBackend, data: [*]const u8, icon_w: c_int, icon_h: c_int) !void {
+    const window = self.window orelse return;
     const surface = if (sdl3)
         c.SDL_CreateSurfaceFrom(
             icon_w,
@@ -684,9 +738,9 @@ pub fn setIconFromABGR8888(self: *SDLBackend, data: [*]const u8, icon_w: c_int, 
 
     if (sdl3) {
         // `toErr` logs the error for us
-        toErr(c.SDL_SetWindowIcon(self.window, surface), "SDL_SetWindowIcon in setIconFromABGR8888") catch {};
+        toErr(c.SDL_SetWindowIcon(window, surface), "SDL_SetWindowIcon in setIconFromABGR8888") catch {};
     } else {
-        c.SDL_SetWindowIcon(self.window, surface);
+        c.SDL_SetWindowIcon(window, surface);
     }
 }
 
@@ -695,10 +749,12 @@ pub fn accessKitShouldInitialize(self: *SDLBackend) bool {
 }
 pub fn accessKitInitInBegin(self: *SDLBackend) !void {
     std.debug.assert(self.ak_should_initialized);
+    // A backend with no window is made with `ak_should_initialized` false.
+    const window = self.window.?;
     if (sdl3) {
-        try toErr(c.SDL_ShowWindow(self.window), "SDL_ShowWindow in accessKitInitInBegin");
+        try toErr(c.SDL_ShowWindow(window), "SDL_ShowWindow in accessKitInitInBegin");
     } else {
-        c.SDL_ShowWindow(self.window);
+        c.SDL_ShowWindow(window);
     }
     self.ak_should_initialized = false;
 }
@@ -769,51 +825,64 @@ pub fn cursorShow(_: *SDLBackend, value: ?bool) bool {
     }
 }
 
+/// Returns the system's handle of the window, which is null on SDL2 and if the backend has no
+/// window.
 pub fn native(self: *SDLBackend, _: *dvui.Window) dvui.Window.Native {
     if (sdl3) {
-        const props = c.SDL_GetWindowProperties(self.window);
-        switch (builtin.os.tag) {
-            .windows => return .{ .hwnd = c.SDL_GetPointerProperty(props, c.SDL_PROP_WINDOW_WIN32_HWND_POINTER, null) },
-            .macos => return .{ .cocoa_window = c.SDL_GetPointerProperty(props, c.SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, null) },
-            else => return {},
+        if (self.window) |window| {
+            const props = c.SDL_GetWindowProperties(window);
+            switch (builtin.os.tag) {
+                .windows => return .{
+                    .hwnd = c.SDL_GetPointerProperty(props, c.SDL_PROP_WINDOW_WIN32_HWND_POINTER, null),
+                },
+                .macos => return .{
+                    .cocoa_window = c.SDL_GetPointerProperty(props, c.SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, null),
+                },
+                else => return {},
+            }
         }
-    } else {
-        switch (builtin.os.tag) {
-            .windows => return .{ .hwnd = null },
-            .macos => return .{ .cocoa_window = null },
-            else => return {},
-        }
+    }
+    switch (builtin.os.tag) {
+        .windows => return .{ .hwnd = null },
+        .macos => return .{ .cocoa_window = null },
+        else => return {},
     }
 }
 
+/// Sets the window's title. Does nothing if the backend has no window.
 pub fn title(self: *SDLBackend, _: *dvui.Window, new_title: []const u8) void {
+    const window = self.window orelse return;
     var buf: [300]u8 = @splat(0);
     const c_text: []const u8 = std.fmt.bufPrintSentinel(&buf, "{s}", .{new_title}, 0) catch "title: Error";
-    _ = c.SDL_SetWindowTitle(self.window, c_text.ptr);
+    _ = c.SDL_SetWindowTitle(window, c_text.ptr);
 }
 
+/// Makes the window fullscreen, maximized or normal. Does nothing if the backend has no window.
 pub fn windowStateSet(self: *SDLBackend, _: *dvui.Window, state: dvui.enums.WindowState) void {
+    const window = self.window orelse return;
     switch (state) {
         .fullscreen => {
             if (sdl3) _ = c.SDL_SetHint(c.SDL_HINT_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY, "1");
-            _ = c.SDL_SetWindowFullscreen(self.window, if (sdl3) true else 1);
+            _ = c.SDL_SetWindowFullscreen(window, if (sdl3) true else 1);
         },
         .maximize => {
-            _ = c.SDL_SetWindowFullscreen(self.window, if (sdl3) false else 0);
-            _ = c.SDL_MaximizeWindow(self.window);
+            _ = c.SDL_SetWindowFullscreen(window, if (sdl3) false else 0);
+            _ = c.SDL_MaximizeWindow(window);
         },
         .normal => {
-            _ = c.SDL_SetWindowFullscreen(self.window, if (sdl3) false else 0);
-            _ = c.SDL_RestoreWindow(self.window);
+            _ = c.SDL_SetWindowFullscreen(window, if (sdl3) false else 0);
+            _ = c.SDL_RestoreWindow(window);
         },
     }
 }
 
+/// Brings the window to the front. Does nothing if the backend has no window.
 pub fn raise(self: *SDLBackend, _: *dvui.Window) void {
+    const window = self.window orelse return;
     if (sdl3) {
-        toErr(c.SDL_RaiseWindow(self.window), "SDL_RaiseWindow in raise") catch {};
+        toErr(c.SDL_RaiseWindow(window), "SDL_RaiseWindow in raise") catch {};
     } else {
-        c.SDL_RaiseWindow(self.window);
+        c.SDL_RaiseWindow(window);
     }
 }
 
@@ -916,6 +985,7 @@ pub fn addAllEvents(self: *SDLBackend, win: *dvui.Window) !void {
 /// Note that contrary to `addEvent`, this function return true if the event is sent based on the
 ///  SDL_Window handle (i.e. OS Window dispatch) and doesn't care about subwindows.
 fn addEventWinRecursive(self: *SDLBackend, event: *c.SDL_Event, win: *dvui.Window, target_win: *c.SDL_Window) !bool {
+    // A backend with no window is matched by no event, and passes each on to its children.
     if (self.window == target_win) {
         _ = try self.addEvent(win, event.*);
         return true;
@@ -984,7 +1054,10 @@ pub fn setCursor(self: *SDLBackend, cursor: dvui.enums.Cursor) void {
     self.manage_backend_tracking.check(.setCursor);
 }
 
+/// Starts text input at `rect`, or stops it if `rect` is null. Does nothing if the backend has
+/// no window, which takes no text.
 pub fn textInputRect(self: *SDLBackend, rect: ?dvui.Rect.Natural) void {
+    if (self.window == null) return;
     // SDL_StartTextInput unconditionally re-applies text input properties every
     // call, which on iOS tears the hidden UITextField out of the view hierarchy
     // and re-adds it (see UIKit_SetTextInputProperties), thrashing the on-screen
@@ -1103,7 +1176,7 @@ pub fn deinit(self: *SDLBackend) void {
     }
 
     if (self.we_own_window) {
-        if (self.init_opts_save != null and self.init_opts_save.?.persist_window_geometry) {
+        if (self.window != null and self.init_opts_save != null and self.init_opts_save.?.persist_window_geometry) {
             self.trackGeometry();
             WindowGeometry.save(self) catch {
                 log.err("failed to save WindowGeometry", .{});
@@ -1111,7 +1184,8 @@ pub fn deinit(self: *SDLBackend) void {
         }
         if (self.offscreen) |texture| c.SDL_DestroyTexture(texture);
         c.SDL_DestroyRenderer(self.renderer);
-        c.SDL_DestroyWindow(self.window);
+        if (self.window) |window| c.SDL_DestroyWindow(window);
+        if (self.surface) |surface| if (sdl3) c.SDL_DestroySurface(surface) else c.SDL_FreeSurface(surface);
         if (self.sdl_quit) {
             c.SDL_Quit();
         }
@@ -1445,7 +1519,8 @@ pub fn systemAppearanceFeed(_: *SDLBackend, fed: dvui.SystemAppearance) void {
 }
 
 pub fn hasFocus(self: *SDLBackend) bool {
-    return c.SDL_GetWindowFlags(self.window) & c.SDL_WINDOW_INPUT_FOCUS != 0;
+    const window = self.window orelse return false;
+    return c.SDL_GetWindowFlags(window) & c.SDL_WINDOW_INPUT_FOCUS != 0;
 }
 
 pub fn prefersReducedMotion(_: *@This()) bool {
@@ -1588,22 +1663,30 @@ pub fn windowSize(self: *SDLBackend) dvui.Size.Natural {
     return size;
 }
 
-/// The window size as SDL reports it, ignoring `rotation`.
+/// The window size as SDL reports it, ignoring `rotation`. With no window it is the size of the
+/// surface drawn on.
 pub fn nativeWindowSize(self: *SDLBackend) dvui.Size.Natural {
     var w: i32 = undefined;
     var h: i32 = undefined;
-    if (sdl3) {
-        toErr(c.SDL_GetWindowSize(self.window, &w, &h), "SDL_GetWindowSize in windowSize") catch return self.last_window_size;
-    } else {
-        c.SDL_GetWindowSize(self.window, &w, &h);
+    if (self.window) |window| {
+        if (sdl3) {
+            toErr(c.SDL_GetWindowSize(window, &w, &h), "SDL_GetWindowSize in windowSize") catch
+                return self.last_window_size;
+        } else {
+            c.SDL_GetWindowSize(window, &w, &h);
+        }
+    } else if (self.surface) |surface| {
+        w, h = .{ surface.w, surface.h };
     }
     self.last_window_size = .{ .w = @as(f32, @floatFromInt(w)), .h = @as(f32, @floatFromInt(h)) };
     return self.last_window_size;
 }
 
+/// Returns the content scale of the window's display, or of the primary display if the backend
+/// has no window.
 pub fn contentScale(self: *SDLBackend) f32 {
     if (sdl3) {
-        const display_id = c.SDL_GetDisplayForWindow(self.window);
+        const display_id = if (self.window) |window| c.SDL_GetDisplayForWindow(window) else c.SDL_GetPrimaryDisplay();
         const scale = c.SDL_GetDisplayContentScale(display_id);
         if (scale == 0.0) {
             log.err("SDL_GetDisplayContentScale returned 0", .{});
@@ -1888,7 +1971,12 @@ pub fn textureUpdatePlanar(self: *SDLBackend, texture: dvui.Texture, planes: []c
     }
 }
 
-fn updateTexturePacked(self: *SDLBackend, texture: dvui.Texture, rect: ?*const c.SDL_Rect, pixels: [*]const u8,) !void {
+fn updateTexturePacked(
+    self: *SDLBackend,
+    texture: dvui.Texture,
+    rect: ?*const c.SDL_Rect,
+    pixels: [*]const u8,
+) !void {
     const off_x: u32 = if (rect) |r| @intCast(r.x) else 0;
     const off_y: u32 = if (rect) |r| @intCast(r.y) else 0;
     switch (texture.format) {
@@ -2359,8 +2447,9 @@ pub fn renderTarget(self: *SDLBackend, texture: ?dvui.TextureTarget) !void {
 /// This only saves the current geometry, writing file performed only at win deinit
 fn trackGeometry(self: *SDLBackend) void {
     if (self.init_opts_save) |opts| if (!opts.persist_window_geometry) return;
+    const window = self.window orelse return;
 
-    const flags = c.SDL_GetWindowFlags(self.window);
+    const flags = c.SDL_GetWindowFlags(window);
     if (flags & c.SDL_WINDOW_MINIMIZED != 0) {
         // don't track
         //std.debug.print("track: minimized\n", .{});
@@ -2385,8 +2474,8 @@ fn trackGeometry(self: *SDLBackend) void {
     var y: c_int = 0;
     var w: c_int = 0;
     var h: c_int = 0;
-    const winpos = c.SDL_GetWindowPosition(self.window, &x, &y);
-    const winsiz = c.SDL_GetWindowSize(self.window, &w, &h);
+    const winpos = c.SDL_GetWindowPosition(window, &x, &y);
+    const winsiz = c.SDL_GetWindowSize(window, &w, &h);
     if (sdl3) {
         if (!winpos) return;
         if (!winsiz) return;
