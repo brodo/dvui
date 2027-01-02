@@ -115,6 +115,12 @@ pub const StartOptions = struct {
     /// See `persist_window_geometry`.
     /// When null, the SDL backend uses `SDL_GetPrefPath(org, app)`.
     pref_path: ?[:0]const u8 = null,
+    /// Makes the application window (currently SDL only). If false, the app has no window of
+    /// its own: `frameFn` runs in a `dvui.Window` that draws nowhere and opens every window the
+    /// program shows with `dvui.osWindow`. The program then runs until `frameFn` returns
+    /// `.close` or a quit is not handled, also after its last OS window has closed. `size` and
+    /// `title` are the defaults of those windows, and `position` and `hidden` are not read.
+    main_window: bool = true,
     /// Will be passed to `dvui.Window.init`
     ///
     /// Options like `keybinds` should be used with care as it will

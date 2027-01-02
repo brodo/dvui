@@ -1004,7 +1004,10 @@ fn addEventWinRecursive(self: *SDLBackend, event: *c.SDL_Event, win: *dvui.Windo
     return false;
 }
 
+/// Sets the mouse cursor to `cursor`. Does nothing if the backend has no window, which the mouse
+/// never enters, so that it does not change the cursor an OS window of the program set.
 pub fn setCursor(self: *SDLBackend, cursor: dvui.enums.Cursor) void {
+    if (self.window == null) return;
     // NOTE: SDL3's UIKit driver has no system cursors, so SDL_CreateSystemCursor always fails there.
     if (builtin.os.tag == .ios) return;
     if (cursor == self.cursor_last) return;
@@ -3292,6 +3295,34 @@ pub fn enableSDLLogging() void {
     }
 }
 
+/// Returns the backend of a `dvui.App` started with `start`. It has the application window
+/// unless `start.main_window` is false, when it has none, and SDL is told not to quit when the
+/// program's last OS window closes.
+fn appBackend(start: dvui.App.StartOptions, io: std.Io, environ_map: ?*std.process.Environ.Map) !SDLBackend {
+    const init_options: InitOptions = .{
+        .io = io,
+        .environ_map = environ_map,
+        .size = start.size,
+        .position = start.position,
+        .app_id = start.app_id,
+        .min_size = start.min_size,
+        .max_size = start.max_size,
+        .vsync = start.vsync,
+        .title = start.title,
+        .app = start.app,
+        .org = start.org,
+        .icon = start.icon,
+        .hidden = start.hidden,
+        .transparent = start.transparent,
+        .persist_window_geometry = start.persist_window_geometry,
+        .pref_path = start.pref_path,
+    };
+    if (start.main_window) return initWindow(init_options);
+    // The string of SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, so that SDL2 older than 2.0.22 compiles.
+    _ = c.SDL_SetHint("SDL_QUIT_ON_LAST_WINDOW_CLOSE", "0");
+    return initWindowless(init_options);
+}
+
 /// This is what is run if you are using `dvui.App` with this backend.
 pub fn main(main_init: std.process.Init) !u8 {
     dvui.App.main_init = main_init;
@@ -3332,27 +3363,10 @@ pub fn main(main_init: std.process.Init) !u8 {
 
     const init_opts = app.config.get();
 
-    // init SDL backend (creates and owns OS window)
-    var back = try initWindow(.{
-        .io = init_opts.io orelse main_init.io,
-        .environ_map = main_init.environ_map,
-        .size = init_opts.size,
-        .position = init_opts.position,
-        .app_id = init_opts.app_id,
-        .min_size = init_opts.min_size,
-        .max_size = init_opts.max_size,
-        .vsync = init_opts.vsync,
-        .title = init_opts.title,
-        .app = init_opts.app,
-        .org = init_opts.org,
-        .icon = init_opts.icon,
-        .hidden = init_opts.hidden,
-        .transparent = init_opts.transparent,
-        .persist_window_geometry = init_opts.persist_window_geometry,
-        .pref_path = init_opts.pref_path,
-    });
+    // init SDL backend (creates and owns the OS window, if the app has one)
+    var back = try appBackend(init_opts, init_opts.io orelse main_init.io, main_init.environ_map);
     defer back.deinit();
-    back.rotationConfigure(main_init.environ_map);
+    if (back.window != null) back.rotationConfigure(main_init.environ_map);
 
     // KMS/DRM has no screen saver to enable.
     if (!isKmsdrm()) {
@@ -3437,25 +3451,9 @@ fn appInit(appstate: ?*?*anyopaque, argc: c_int, argv: ?[*:null]?[*:0]u8) callco
 
     const init_opts = app.config.get();
 
-    // init SDL backend (creates and owns OS window)
-    appState.back = initWindow(.{
-        .io = appState.io,
-        .size = init_opts.size,
-        .position = init_opts.position,
-        .app_id = init_opts.app_id,
-        .min_size = init_opts.min_size,
-        .max_size = init_opts.max_size,
-        .vsync = init_opts.vsync,
-        .title = init_opts.title,
-        .org = init_opts.org,
-        .app = init_opts.app,
-        .icon = init_opts.icon,
-        .hidden = init_opts.hidden,
-        .transparent = init_opts.transparent,
-        .persist_window_geometry = init_opts.persist_window_geometry,
-        .pref_path = init_opts.pref_path,
-    }) catch |err| {
-        log.err("initWindow failed: {any}", .{err});
+    // init SDL backend (creates and owns the OS window, if the app has one)
+    appState.back = appBackend(init_opts, appState.io, null) catch |err| {
+        log.err("appBackend failed: {any}", .{err});
         return c.SDL_APP_FAILURE;
     };
 
@@ -3614,6 +3612,23 @@ fn appIterate(_: ?*anyopaque) callconv(.c) c.SDL_AppResult {
     appState.no_wait = false;
 
     return c.SDL_APP_CONTINUE;
+}
+
+test "an App with no main window gets a backend with no window, and SDL quits not at the last window's close" {
+    if (!sdl3) return error.SkipZigTest;
+    defer _ = c.SDL_ResetHint(c.SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE);
+    var back = try appBackend(.{
+        .size = .{ .w = 300, .h = 200 },
+        .vsync = false,
+        .title = "",
+        .app = "",
+        .org = "",
+        .persist_window_geometry = false,
+        .main_window = false,
+    }, std.testing.io, null);
+    defer back.deinit();
+    try std.testing.expect(back.window == null);
+    try std.testing.expect(!c.SDL_GetHintBoolean(c.SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, true));
 }
 
 test "the program is named to SDL by the app id and the name given" {
